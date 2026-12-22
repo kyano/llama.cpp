@@ -3034,12 +3034,52 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        // reuse a matching checkpoint instead of repeating the state copy
+        // allow cur.pos_min <= pos_min so restored SWA checkpoints (saved with pos_min = 0, restored with pos_min > 0) still match
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            const auto & cur = *ckpt;
+            if (cur.n_tokens == n_tokens_new &&
+                cur.pos_min >= 0 && cur.pos_min <= pos_min && cur.pos_max == pos_max &&
+                !cur.data_tgt.empty()) {
+                bool dft_ok = ctx_dft == nullptr;
+                if (ctx_dft != nullptr && !cur.data_dft.empty()) {
+                    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                    const llama_pos dft_pos_min = mem_dft ? llama_memory_seq_pos_min(mem_dft, slot.id) : -1;
+                    const llama_pos dft_pos_max = mem_dft ? llama_memory_seq_pos_max(mem_dft, slot.id) : -1;
+                    const size_t dft_needed = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                    dft_ok = cur.data_dft.size() == dft_needed &&
+                             (dft_pos_max < 0 || (dft_pos_max == cur.pos_max && cur.pos_min <= dft_pos_min));
+                }
+
+                if (dft_ok) {
+                    std::vector<uint8_t> spec_state;
+                    common_speculative_get_state(spec.get(), slot.id, spec_state);
+                    if (cur.data_spec == spec_state) {
+                        SLT_TRC(slot, "reusing existing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                                cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+                        return;
+                    }
+                }
+            }
+        }
+
+        std::shared_ptr<common_prompt_checkpoint> recycled;
+        auto try_recycle = [&](std::shared_ptr<const common_prompt_checkpoint> & candidate) {
+            if (candidate.use_count() == 1 &&
+                (!recycled || candidate->data_tgt.capacity() > recycled->data_tgt.capacity())) {
+                // checkpoints are always constructed non-const via make_shared<common_prompt_checkpoint>
+                recycled = std::const_pointer_cast<common_prompt_checkpoint>(candidate);
+                candidate.reset();
+            }
+        };
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
@@ -3055,6 +3095,7 @@ private:
                     SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                             cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+                    try_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
                     continue;
                 }
@@ -3070,15 +3111,16 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            try_recycle(slot.prompt.checkpoints.front());
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    try_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -3086,18 +3128,39 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = recycled ? std::move(recycled) : std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.data_spec.clear();
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+        cur.update_pos(n_tokens_new, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        auto shrink_before_copy = [](common_state_data & buf, size_t needed) {
+            if (buf.capacity() > 2 * std::max<size_t>(needed, 1024 * 1024)) {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        };
+
+        if (ctx_tgt != nullptr) {
+            const size_t needed_tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            shrink_before_copy(cur.data_tgt, needed_tgt);
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+
+        if (ctx_dft != nullptr) {
+            const size_t needed_dft = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            shrink_before_copy(cur.data_dft, needed_dft);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        } else if (cur.data_dft.capacity() > 0) {
+            cur.data_dft.clear();
+            cur.data_dft.shrink_to_fit();
+        }
+
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -4538,6 +4601,9 @@ private:
 
                                     SLT_DBG(slot, "trying to reuse chunks with size > %d, n_past = %d\n", n_cache_reuse, n_past);
 
+                                    const size_t n_past_orig = n_past;
+                                    bool did_shift = false;
+
                                     while (head_c < slot.prompt.tokens.size() &&
                                            head_p < input_tokens.size()) {
 
@@ -4549,6 +4615,7 @@ private:
                                         }
 
                                         if (n_match >= (size_t) n_cache_reuse) {
+                                            did_shift = true;
                                             SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
                                             //for (size_t i = head_p; i < head_p + n_match; i++) {
                                             //    SLT_DBG(slot, "cache token %3zu: %6d '%s'\n", i, prompt_tokens[i], common_token_to_piece(ctx_tgt, prompt_tokens[i]).c_str());
@@ -4568,6 +4635,20 @@ private:
                                             head_p += n_match;
                                         } else {
                                             head_c += 1;
+                                        }
+                                    }
+
+                                    // erase checkpoints covering positions replaced by shifted chunks
+                                    if (did_shift) {
+                                        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                                            const auto & cur = **it;
+                                            if (cur.n_tokens > (int64_t) n_past_orig || cur.pos_max >= (llama_pos) n_past_orig) {
+                                                SLT_TRC(slot, "erased pre-shift context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past_orig = %zu)\n",
+                                                        cur.pos_min, cur.pos_max, cur.n_tokens, n_past_orig);
+                                                it = slot.prompt.checkpoints.erase(it);
+                                            } else {
+                                                ++it;
+                                            }
                                         }
                                     }
 
@@ -4836,6 +4917,52 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+
+                    const int32_t n_tokens_begin = slot.prompt.n_tokens();
+                    const int32_t n_tokens_rem   = slot.task->n_tokens() - n_tokens_begin;
+
+                    // avoid two checkpoints a few tokens apart when the remaining prompt finishes in one batch
+                    const int32_t n_last_4     = std::min<int32_t>(n_batch, 4);
+                    const int32_t n_ckpt_span  = std::min<int32_t>(n_batch, 4 + n_ubatch) - n_last_4;
+                    const int32_t min_ckpt_gap = std::min<int32_t>(n_ckpt_span, 32);
+
+                    bool skip_last_checkpoint_split = false;
+                    if (do_checkpoint && pos_min >= 0 && !has_mtmd &&
+                            n_tokens_rem > 0 &&
+                            n_tokens_rem <= n_batch - batch.size() &&
+                            n_tokens_rem - n_last_4 < min_ckpt_gap) {
+                        bool has_early_break =
+                            (wait_shared && slot.task->n_tokens_shared >= n_tokens_begin && slot.task->n_tokens_shared < slot.task->n_tokens()) ||
+                            (slot.n_tokens_split >= n_tokens_begin && slot.n_tokens_split < slot.task->n_tokens()) ||
+                            (n_decision_first >= n_tokens_begin && n_decision_first < slot.task->n_tokens()) ||
+                            (alora_scale > 0 && slot.alora_invocation_start - 1 >= n_tokens_begin && slot.alora_invocation_start - 1 < slot.task->n_tokens());
+
+                        if (!has_early_break) {
+                            const auto & checkpoints = slot.prompt.checkpoints;
+                            for (int32_t p = n_tokens_begin; p < slot.task->n_tokens(); ++p) {
+                                if (input_tokens[p] == LLAMA_TOKEN_NULL) {
+                                    has_early_break = true;
+                                    break;
+                                }
+                                const int32_t p_next = p + 1;
+                                if (p_next < slot.task->n_tokens() &&
+                                        p_next - n_tokens_begin > 8 &&
+                                        spans.is_user_start(p_next) &&
+                                        (p_next == last_user_pos || checkpoints.empty() || p_next > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
+                                    has_early_break = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        skip_last_checkpoint_split = !has_early_break;
+                    }
+
+                    bool skipped_user_start_near_begin = false;
+                    bool skipped_last_user_near_begin  = false;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4879,12 +5006,19 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // skip breaking when only a few tokens were added since batch start (e.g. turn delimiters)
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
                             if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                if (pos - n_tokens_begin > 8) {
+                                    break;
+                                }
+                                skipped_user_start_near_begin = true;
+                                if (pos == last_user_pos) {
+                                    skipped_last_user_near_begin = true;
+                                }
                             }
                         }
 
@@ -4894,10 +5028,13 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset == 4 && skip_last_checkpoint_split) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4915,13 +5052,15 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool is_final_prompt_batch = slot.prompt.n_tokens() == slot.task->n_tokens();
+                    const bool at_ckpt_offset_ubatch = slot.task->n_tokens() == n_tokens_start + std::min(n_batch, 4 + n_ubatch);
+                    const bool near_prompt_end = is_final_prompt_batch || at_ckpt_offset_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_user_start = spans.is_user_start(n_tokens_start) || skipped_user_start_near_begin;
+                    const bool is_last_user_message = n_tokens_start == last_user_pos || skipped_last_user_near_begin;
 
                     // entire prompt has been processed
-                    if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                    if (is_final_prompt_batch) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
 
                         GGML_ASSERT(batch.size() > 0);
@@ -4946,9 +5085,6 @@ private:
                         }
                     }
 
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-
                     // nothing to checkpoint yet
                     // TODO: is this check needed?
                     if (do_checkpoint && pos_min < 0) {
@@ -4961,7 +5097,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || skipped_user_start_near_begin || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
