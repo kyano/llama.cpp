@@ -185,6 +185,11 @@ else()
         set(XC_FLAGS -O3)
     endif()
 
+    # bf16 support is a runtime device property; on older toolchains the __METAL_VERSION__ < 310 guard in kernels/common.h drops these kernels
+    if (GGML_METAL_HAS_BF16)
+        list   (APPEND XC_FLAGS -DGGML_METAL_HAS_BF16)
+    endif()
+
     execute_process(COMMAND xcrun -sdk ${METAL_SDK} --show-sdk-version OUTPUT_VARIABLE METAL_SDK_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
     if (METAL_SDK_VERSION VERSION_GREATER_EQUAL 26.0)
         set(GGML_METAL_HAS_TENSOR_LIB ON)
