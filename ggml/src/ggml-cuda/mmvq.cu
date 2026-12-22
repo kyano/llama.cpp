@@ -707,8 +707,11 @@ static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int n
     return GGML_CUDA_MMVQ_K_DEFAULT;
 }
 
+#include "mmvq-opt.cuh"
+
 template <ggml_type type>
 static void ggml_cuda_mmvq_switch_ncols_dst(
+        ggml_cuda_pool * pool,
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
         const ggml_type type_dst, const int ncols_x, const int nrows_x, const int ncols_dst, const int nrows_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
@@ -729,6 +732,17 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
     const bool has_ids = ids != nullptr;
+
+    if (mmvq_try_launch_opt<type>(
+            pool, vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst,
+            stride_row_x, stride_col_y, stride_col_dst,
+            nchannels_x, nchannels_y, nchannels_dst, nchannels_y_fd, channel_ratio_fd,
+            stride_channel_x, stride_channel_y, stride_channel_dst,
+            nsamples_x, nsamples_dst, sample_ratio_fd,
+            stride_sample_x, stride_sample_y, stride_sample_dst,
+            ids_stride, device, cc, stream)) {
+        return;
+    }
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
@@ -818,6 +832,7 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
 }
 
 static void ggml_cuda_mmvq_switch_type(
+        ggml_cuda_pool * pool,
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
         const ggml_type type_dst, const int ncols_x, const int nrows_x, const int ncols_dst, const int nrows_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
@@ -828,7 +843,7 @@ static void ggml_cuda_mmvq_switch_type(
 #define CASE(type_)                                                                                                 \
         case (type_):                                                                                               \
             ggml_cuda_mmvq_switch_ncols_dst<(type_)>                                                                \
-                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x,          \
+                (pool, vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x,    \
                  stride_col_y, stride_col_dst, nchannels_x, nchannels_y, nchannels_dst, stride_channel_x,           \
                  stride_channel_y, stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y,  \
                  stride_sample_dst, ids_stride, stream);                                                            \
@@ -1164,7 +1179,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     ggml_cuda_mmvq_switch_type(
-        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+        &ctx.pool(), src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
@@ -1195,7 +1210,7 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
     ggml_cuda_mmvq_switch_type(
-        src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, row_diff, stride_row_x, stride_col_y, nrows_dst,
+        nullptr, src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, row_diff, stride_row_x, stride_col_y, nrows_dst,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);

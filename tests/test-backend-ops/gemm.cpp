@@ -2097,6 +2097,22 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}));
         }
     }
+
+    // Small-K sub-warp packing and narrow-M split-K MMVQ shapes (dense and MoE)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_NVFP4}) {
+        for (int64_t n : {1, 4}) {
+            for (int64_t k : {64, 128, 256}) {
+                for (int64_t m : {33, 256}) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, n, k));
+                }
+            }
+            for (int64_t m : {8, 17}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 4096, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, n, 4096));
+            }
+        }
+    }
 #else
     // m = a rows
     // n = b rows

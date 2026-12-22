@@ -5195,6 +5195,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, type, type, 2048));
     }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_RES_MM, GGML_TYPE_F32,  GGML_TYPE_BF16));
+    // Small-K sub-warp packing and narrow-M split-K MMVQ fused add shapes
+    for (ggml_type type_res : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 4}) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 33, n,  128, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, type_res));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 17, n, 4096, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, type_res));
+        }
+    }
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
 
