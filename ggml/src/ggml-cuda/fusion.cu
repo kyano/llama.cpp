@@ -2295,6 +2295,117 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// ADD -> RMS_NORM -> MUL (2 live outputs: add residual + mul normalized)
+static bool ggml_cuda_match_add_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int out_nodes[] = { i, i + 2 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, out_nodes, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * add  = cgraph->nodes[i];
+    const ggml_tensor * norm = cgraph->nodes[i + 1];
+    const ggml_tensor * mul  = cgraph->nodes[i + 2];
+
+    const ggml_type type = add->type;
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || norm->type != type || mul->type != type) {
+        return false;
+    }
+
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    if (a == nullptr || b == nullptr || a->type != type || (b->type != GGML_TYPE_F32 && b->type != type)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(a, add) || !ggml_is_contiguous_rows(a) || !ggml_is_contiguous_rows(b) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+
+    if (norm->src[0] != add || !ggml_are_same_shape(norm, add) || ggml_get_op_params_f32(norm, 0) < 0.0f) {
+        return false;
+    }
+
+    if (mul->src[0] != norm && mul->src[1] != norm) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (w == nullptr || w == norm || w->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(w) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    if (norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], norm)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(mul, add)) {
+        return false;
+    }
+
+    return true;
+}
+
+// RMS_NORM(eps1) -> MUL(w1) -> ADD(res) -> RMS_NORM(eps2) -> MUL(w2) (2 live outputs: add residual + mul2 normalized)
+static bool ggml_cuda_match_rms_norm_mul_add_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int out_nodes[] = { i + 2, i + 4 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, out_nodes, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * norm1 = cgraph->nodes[i];
+    const ggml_tensor * mul1  = cgraph->nodes[i + 1];
+    const ggml_tensor * add   = cgraph->nodes[i + 2];
+    const ggml_tensor * norm2 = cgraph->nodes[i + 3];
+    const ggml_tensor * mul2  = cgraph->nodes[i + 4];
+
+    const ggml_type type = norm1->type;
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || norm1->src[0] == nullptr || norm1->src[0]->type != type ||
+        mul1->type != type || add->type != type || norm2->type != type || mul2->type != type) {
+        return false;
+    }
+
+    const ggml_tensor * x = norm1->src[0];
+    if (!ggml_is_contiguous_rows(x) || !ggml_are_same_shape(x, norm1) || ggml_get_op_params_f32(norm1, 0) < 0.0f) {
+        return false;
+    }
+
+    if (mul1->src[0] != norm1 && mul1->src[1] != norm1) {
+        return false;
+    }
+    const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    if (w1 == nullptr || w1 == norm1 || w1->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(w1) || !ggml_are_same_shape(mul1, norm1)) {
+        return false;
+    }
+    if (norm1 == mul1->src[1] && !ggml_are_same_shape(mul1->src[0], norm1)) {
+        return false;
+    }
+
+    if (add->src[0] != mul1 && add->src[1] != mul1) {
+        return false;
+    }
+    const ggml_tensor * res = add->src[0] == mul1 ? add->src[1] : add->src[0];
+    if (res == nullptr || res == mul1 || (res->type != GGML_TYPE_F32 && res->type != type) ||
+        !ggml_is_contiguous_rows(res) || !ggml_is_contiguous(add) || !ggml_are_same_shape(add, norm1)) {
+        return false;
+    }
+
+    if (norm2->src[0] != add || !ggml_are_same_shape(norm2, add) || ggml_get_op_params_f32(norm2, 0) < 0.0f) {
+        return false;
+    }
+
+    if (mul2->src[0] != norm2 && mul2->src[1] != norm2) {
+        return false;
+    }
+    const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+    if (w2 == nullptr || w2 == norm2 || w2->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(w2) ||
+        !ggml_is_contiguous(mul2) || !ggml_are_same_shape(mul2, add)) {
+        return false;
+    }
+    if (norm2 == mul2->src[1] && !ggml_are_same_shape(mul2->src[0], norm2)) {
+        return false;
+    }
+
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2865,6 +2976,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_rms_norm_mul_add_rms_norm_mul(cgraph, i)) {
+        const int out_nodes[] = { i + 2, i + 4 };
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 2, nullptr, true) &&
+            !ggml_cuda_tensors_overlap(cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
+            ggml_cuda_fusion_count(cuda_ctx->device, "RMS_NORM+MUL+ADD+RMS_NORM+MUL");
+            ggml_cuda_op_rms_norm_mul_add_rms_norm_mul(
+                *cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4]);
+            return 4;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_fusion_count(cuda_ctx->device, "RMS_NORM+MUL+ADD");
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
@@ -2875,6 +2997,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_fusion_count(cuda_ctx->device, "RMS_NORM+MUL");
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (node->op == GGML_OP_ADD && ggml_cuda_match_add_rms_norm_mul(cgraph, i)) {
+        const int out_nodes[] = { i, i + 2 };
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 2, nullptr, true) &&
+            !ggml_cuda_tensors_overlap(cgraph->nodes[i], cgraph->nodes[i + 2])) {
+            ggml_cuda_fusion_count(cuda_ctx->device, "ADD+RMS_NORM+MUL");
+            ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+            return 2;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
@@ -3007,6 +3139,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), depth_mix.dst);
             }
             i += n - 1;
+            continue;
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && ggml_cuda_match_rms_norm_mul_add_rms_norm_mul(cgraph, i)) {
+            add_alloc_deps(i, i + 4);
+            i += 4;
+            continue;
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_ADD && ggml_cuda_match_add_rms_norm_mul(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
             continue;
         }
 
@@ -3143,28 +3287,59 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
-    struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
-        int last; // the last node that may read the converted rows, -1 if none
-    };
-    std::unordered_map<const ggml_tensor *, producer_info> producers;
-
+    // clear any link left from an earlier split of the same graph
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         ggml_tensor * mul  = cgraph->nodes[i + 1];
-        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
-            continue;
+        if (node->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL && (mul->src[0] == node || mul->src[1] == node)) {
+            mul->extra = nullptr;
         }
-        // a link left from an earlier split of the same graph
-        mul->extra = nullptr;
+    }
 
-        // only checks that do not depend on the batch size, the norm kernel checks the rest
+    if (!enabled) {
+        return;
+    }
+
+    // producers: the final MUL of a fused norm chain, it writes q8_1 rows for MMVQ
+    struct producer_info {
+        int first; // head node of the fused kernel (scratch lifetime starts here)
+        int mul;   // the MUL node index
+        int last;  // the last node that may read the converted rows, -1 if none
+    };
+    std::unordered_map<const ggml_tensor *, producer_info> producers;
+
+    auto register_producer = [&](int first_idx, int mul_idx) {
+        const ggml_tensor * mul = cgraph->nodes[mul_idx];
+        // only checks that do not depend on the batch size, the kernel checks the rest
         const int64_t ne0 = mul->ne[0];
-        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+        if ((mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+            return;
+        }
+        producers[mul] = { first_idx, mul_idx, -1 };
+    };
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+
+        if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_rms_norm_mul_add_rms_norm_mul(cgraph, i)) {
+            register_producer(i, i + 4);
+            i += 4;
             continue;
         }
-        producers[mul] = { i, -1 };
+
+        if (node->op == GGML_OP_ADD && ggml_cuda_match_add_rms_norm_mul(cgraph, i)) {
+            register_producer(i, i + 2);
+            i += 2;
+            continue;
+        }
+
+        if (i + 1 < cgraph->n_nodes && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+            const ggml_tensor * mul = cgraph->nodes[i + 1];
+            if (mul->src[0] == node || mul->src[1] == node) {
+                register_producer(i, i + 1);
+                i += 1;
+            }
+        }
     }
 
     if (producers.empty()) {
@@ -3182,7 +3357,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+        if (it != producers.end() && j > it->second.mul && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
     }
@@ -3194,7 +3369,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
