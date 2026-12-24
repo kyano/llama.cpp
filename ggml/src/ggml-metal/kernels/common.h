@@ -69,16 +69,20 @@ static inline float e8m0_to_fp32(uint8_t x) {
     return as_type<float>(bits);
 }
 
-// UE4M3: unsigned, 4 exponent bits with bias 7, 3 mantissa bits - the NVFP4 sub-block scale
-static inline float ue4m3_to_fp32(uint8_t x) {
-    if (x == 0x7F) {
-        return 0.0f;
-    }
+// decode the E2M1 value in the low nibble of n, scaled by 2^-14, without a lookup table: the 3 magnitude bits
+// land in the fp16 exponent/mantissa (e=0 gives the 0.5 subnormal). same decode as MLX's fp4_e2m1
+static inline half e2m1_dq1(uint32_t n) {
+    const half c = as_type<half>(ushort((n & 7) << 9));
+    return (n & 8) ? -c : c;
+}
 
-    const int e = (x >> 3) & 0xF;
-    const int m = x & 0x7;
+// low / high nibbles of the 4 bytes of w, in byte order, scaled by 2^-14
+static inline float4 e2m1_lo4(uint32_t w) {
+    return float4(e2m1_dq1(w), e2m1_dq1(w >> 8), e2m1_dq1(w >> 16), e2m1_dq1(w >> 24));
+}
 
-    return e == 0 ? m*(1.0f/512.0f) : as_type<float>((uint32_t) (((e + 120) << 23) | (m << 20)));
+static inline float4 e2m1_hi4(uint32_t w) {
+    return float4(e2m1_dq1(w >> 4), e2m1_dq1(w >> 12), e2m1_dq1(w >> 20), e2m1_dq1(w >> 28));
 }
 
 // OCP FP8 E4M3 -> IEEE 754 half bit patterns (all 256 encodings are exact in fp16)
@@ -107,6 +111,19 @@ static inline half f8_e4m3_to_fp16(uint8_t x) {
 
 static inline float f8_e4m3_to_fp32(uint8_t x) {
     return (float) f8_e4m3_to_fp16(x);
+}
+
+// UE4M3: unsigned, 4 exponent bits with bias 7, 3 mantissa bits - the NVFP4 sub-block scale
+static inline half ue4m3_to_fp16(uint8_t x) {
+    const ushort u = x & 0x7F;
+    const half normal = as_type<half>(ushort((u << 7) + 0x2000));
+    const half subn   = as_type<half>(ushort((u << 7) + 0x2400)) - half(0.015625h);
+    const half val    = select(normal, subn, u < 8);
+    return select(val, half(0.0h), u == 0x7F);
+}
+
+static inline float ue4m3_to_fp32(uint8_t x) {
+    return (float) ue4m3_to_fp16(x);
 }
 
 static inline int f8_e4m3_round_to_nearest_even(float x) {

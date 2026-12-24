@@ -1,8 +1,9 @@
-constant bool FC_flash_attn_ext_has_mask  [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
-constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
-constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
-constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
-constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_mask     [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
+constant bool FC_flash_attn_ext_has_sinks    [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
+constant bool FC_flash_attn_ext_has_bias     [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
+constant bool FC_flash_attn_ext_has_scap     [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
+constant bool FC_flash_attn_ext_has_kvpad    [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_bias_idx [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -43,6 +44,8 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * bias,
+        device const char * bias_idxs,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -194,6 +197,8 @@ void kernel_flash_attn_ext_impl(
             if (ic >= args.ne11) {
                 break;
             }
+
+            const int ic_orig = ic;
 
             // the last partial chunk uses the pad buffer as source
             if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
@@ -426,8 +431,28 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
-                // mqk = mqk + slope*mask
-                if (blk_cur != 2) {
+                // mqk = mqk + slope*(mask + bias)
+                if (FC_flash_attn_ext_has_bias_idx) {
+                    float2 mv2 = (blk_cur != 2) ? float2(sm2[j*SH + tiisg]) : float2(0.0f);
+
+                    if ((iq1 + j) < args.ne01) {
+                        const int64_t q_flat = (int64_t) iq3*args.ne01 + (iq1 + j);
+
+                        device const float   * bias_row = (device const float   *) bias      + (q_flat*args.ne02 + iq2)*args.n_bins;
+                        device const int32_t * bins     = (device const int32_t *) bias_idxs + q_flat*args.ne30;
+
+                        const int k0 = ic_orig + 2*tiisg;
+
+                        if (k0     < args.ne11) { mv2[0] += bias_row[bins[k0    ]]; }
+                        if (k0 + 1 < args.ne11) { mv2[1] += bias_row[bins[k0 + 1]]; }
+                    }
+
+                    if (FC_flash_attn_ext_has_bias) {
+                        s2 += mv2*slope;
+                    } else {
+                        s2 += mv2;
+                    }
+                } else if (blk_cur != 2) {
                     if (FC_flash_attn_ext_has_bias) {
                         s2 += s2_t(sm2[j*SH + tiisg])*slope;
                     } else {
@@ -686,12 +711,14 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * bias,
+        device const char * bias_idxs,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, bias, bias_idxs, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;

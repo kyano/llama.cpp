@@ -12,8 +12,9 @@ constant int32_t FC_flash_attn_ext_vec_ns10 [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_ns20 [[function_constant(FC_FLASH_ATTN_EXT_VEC + 21)]];
 constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 22)]];
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
-constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
-constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_sparse   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+constant bool    FC_flash_attn_ext_vec_has_rows     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_bias_idx [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +61,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * bias,
+        device const char * bias_idxs,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -229,6 +232,8 @@ kernel void kernel_flash_attn_ext_vec(
             if (ic >= args.ne11) {
                 break;
             }
+
+            const int ic_orig = ic;
 
             device const half * pm[Q];
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -431,10 +436,13 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                    const short col = NE*tx + ty;
+
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
-                        ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_bias_idx) {
+                        ss[qq*C + col] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + col]);
                     } else {
                         mqk[qq][tx] *= args.scale;
 
@@ -442,13 +450,29 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
-                        if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
-                        } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                        float mv = (float) sm[qq*C + col];
+
+                        if (FC_flash_attn_ext_vec_has_bias_idx) {
+                            const int q_row = iq1*Q + qq;
+                            const int k_col = FC_flash_attn_ext_vec_has_sparse ? spidx[col] : (ic_orig + col);
+
+                            if (q_row < args.ne01 && k_col >= 0 && (FC_flash_attn_ext_vec_has_sparse || k_col < args.ne11)) {
+                                const int64_t q_flat = (int64_t) iq3*args.ne01 + q_row;
+
+                                device const float   * bias_row = (device const float   *) bias      + (q_flat*args.ne02 + iq2)*args.n_bins;
+                                device const int32_t * bins     = (device const int32_t *) bias_idxs + q_flat*args.ne30;
+
+                                mv += bias_row[bins[k_col]];
+                            }
                         }
 
-                        ss[qq*C + NE*tx + ty] = mqk[qq][tx];
+                        if (FC_flash_attn_ext_vec_has_bias) {
+                            mqk[qq][tx] += (qk_t) (mv*slope);
+                        } else {
+                            mqk[qq][tx] += (qk_t) mv;
+                        }
+
+                        ss[qq*C + col] = mqk[qq][tx];
                     }
                 }
             }

@@ -1,12 +1,13 @@
 #include "common.h"
 #include "dequantize.h"
 
-constant short FC_mul_mv_mma_nsg  [[function_constant(FC_MUL_MV_MMA + 0)]];
-constant short FC_mul_mv_mma_ne12 [[function_constant(FC_MUL_MV_MMA + 1)]];
-constant short FC_mul_mv_mma_r2   [[function_constant(FC_MUL_MV_MMA + 2)]];
-constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
-constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
-constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant short FC_mul_mv_mma_nsg       [[function_constant(FC_MUL_MV_MMA + 0)]];
+constant short FC_mul_mv_mma_ne12      [[function_constant(FC_MUL_MV_MMA + 1)]];
+constant short FC_mul_mv_mma_r2        [[function_constant(FC_MUL_MV_MMA + 2)]];
+constant short FC_mul_mv_mma_r3        [[function_constant(FC_MUL_MV_MMA + 3)]];
+constant int   FC_mul_mv_mma_ne00      [[function_constant(FC_MUL_MV_MMA + 4)]];
+constant bool  FC_mul_mv_mma_add       [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant bool  FC_mul_mv_mma_has_scale [[function_constant(FC_MUL_MV_MMA + 6)]];
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
 struct mul_mv_mma_tile {
@@ -69,6 +70,7 @@ inline void mul_mv_mma_store(
         thread float (&acc)[RT][NT][2],
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src2,
+        device const char * scale,
         device char * dst,
         threadgroup char * shmem,
         thread const mul_mv_mma_tile & tile, ushort tiisg, ushort sgitg) {
@@ -103,6 +105,9 @@ inline void mul_mv_mma_store(
         const int r1 = tile.i11 + 8*rt + mul_mv_mma_lane_fn(l) + e;
 
         if (r0 < args.ne01 && r1 < args.ne11) {
+            if (FC_mul_mv_mma_has_scale) {
+                sum *= *(device const float *) (scale + (uint64_t) r0*args.s_nb0);
+            }
             const uint64_t i = (uint64_t) r1*args.ne0 + r0;
             dst_f32[i] = FC_mul_mv_mma_add ? sum + res_f32[i] : sum;
         }
@@ -204,6 +209,7 @@ kernel void kernel_mul_mv_mma_blk(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * scale,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -298,7 +304,7 @@ kernel void kernel_mul_mv_mma_blk(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, scale, dst, shmem, tile, tiisg, sgitg);
 }
 
 
@@ -334,6 +340,7 @@ kernel void kernel_mul_mv_mma_f8(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * scale,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -437,7 +444,7 @@ kernel void kernel_mul_mv_mma_f8(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, scale, dst, shmem, tile, tiisg, sgitg);
 }
 
 typedef decltype(kernel_mul_mv_mma_f8<4, 1>) mul_mv_mma_f8_t;
@@ -529,6 +536,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * scale,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -639,7 +647,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, scale, dst, shmem, tile, tiisg, sgitg);
 }
 
 template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<1, 1>;
@@ -658,6 +666,7 @@ kernel void kernel_mul_mv_mma_gen(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * scale,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -729,7 +738,7 @@ kernel void kernel_mul_mv_mma_gen(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, scale, dst, shmem, tile, tiisg, sgitg);
 }
 
 #define MUL_MV_MMA_GEN(tname, bq, nl, deq) \
