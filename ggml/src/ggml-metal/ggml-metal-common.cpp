@@ -49,6 +49,12 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
+bool ggml_metal_op_mul_mat_use_tensor(const struct ggml_tensor * op, bool has_tensor) {
+    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && op->src[1]->type == GGML_TYPE_F32;
+
+    return has_tensor && !prec_f32;
+}
+
 // the most src1 rows of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
 

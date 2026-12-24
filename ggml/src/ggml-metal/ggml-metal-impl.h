@@ -51,7 +51,7 @@
 #define N_R0_MXFP4 2
 #define N_SG_MXFP4 2
 
-#define N_R0_NVFP4 2
+#define N_R0_NVFP4 4
 #define N_SG_NVFP4 2
 
 #define N_R0_F8_E4M3 2
@@ -106,6 +106,7 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+#define N_R0_ID_NVFP4  8
 #define N_R0_ID_Q4_K   4
 #define N_R0_ID_Q5_K   4
 #define N_R0_ID_Q6_K   4
@@ -493,6 +494,8 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  n_bins;
+    int32_t  ne30;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -529,6 +532,8 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  n_bins;
+    int32_t  ne30;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -562,6 +567,7 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    uint64_t s_nb0;
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
@@ -584,6 +590,7 @@ typedef struct {
     int32_t  nr0;
     int16_t  r2;
     int16_t  r3;
+    uint64_t s_nb0;
 } ggml_metal_kargs_mul_mv;
 
 typedef struct {
@@ -605,6 +612,7 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    uint64_t s_nb0;
 } ggml_metal_kargs_mul_mv_ext;
 
 typedef struct {
@@ -640,6 +648,8 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    uint64_t s_nb0;
+    uint64_t s_nb1;
 } ggml_metal_kargs_mul_mm_id;
 
 typedef struct {
@@ -663,6 +673,8 @@ typedef struct {
     int32_t  ne1;
     uint64_t nb1;
     int32_t  nr0;
+    uint64_t s_nb0;
+    uint64_t s_nb1;
 } ggml_metal_kargs_mul_mv_id;
 
 // NORM

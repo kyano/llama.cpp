@@ -415,21 +415,18 @@ void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 &
 // the 16 weights of a sub-block are the low nibbles of its 8 bytes followed by the high nibbles
 template <typename type4x4>
 void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*il;
+    device const uint32_t * pw = (device const uint32_t *)(xb->qs + 8*il);
+    const uint32_t w0 = pw[0];
+    const uint32_t w1 = pw[1];
 
-    const float d = ue4m3_to_fp32(xb->d[il]);
+    // multiply scale by 16384 in float so fast-math cannot overflow fp16 when d >= 4
+    const float ds = ue4m3_to_fp32(xb->d[il]) * 16384.0f;
 
     float4x4 reg_f;
-
-    for (int i = 0; i < 4; ++i) {
-        device const uint8_t * qb = q + 4*(i % 2);
-        const uint8_t shr = i < 2 ? 0 : 4;
-
-        reg_f[i][0] = d * kvalues_mxfp4_f[(qb[0] >> shr) & 0x0F];
-        reg_f[i][1] = d * kvalues_mxfp4_f[(qb[1] >> shr) & 0x0F];
-        reg_f[i][2] = d * kvalues_mxfp4_f[(qb[2] >> shr) & 0x0F];
-        reg_f[i][3] = d * kvalues_mxfp4_f[(qb[3] >> shr) & 0x0F];
-    }
+    reg_f[0] = ds * e2m1_lo4(w0);
+    reg_f[1] = ds * e2m1_lo4(w1);
+    reg_f[2] = ds * e2m1_hi4(w0);
+    reg_f[3] = ds * e2m1_hi4(w1);
 
     reg = (type4x4) reg_f;
 }
@@ -439,15 +436,13 @@ void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 &
     const short s   = il/4; // sub-block
     const short il4 = il%4; // 4-weight chunk within the sub-block
 
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*s + 4*(il4 % 2);
+    device const uint32_t * pw = (device const uint32_t *)(xb->qs + 8*s);
+    const uint32_t w = pw[il4 & 1];
 
-    const float d = ue4m3_to_fp32(xb->d[s]);
-    const uint8_t shr = il4 >= 2 ? 4 : 0;
+    const float ds = ue4m3_to_fp32(xb->d[s]) * 16384.0f;
+    const float4 v = il4 >= 2 ? e2m1_hi4(w) : e2m1_lo4(w);
 
-    reg[0] = d * kvalues_mxfp4_f[(q[0] >> shr) & 0x0F];
-    reg[1] = d * kvalues_mxfp4_f[(q[1] >> shr) & 0x0F];
-    reg[2] = d * kvalues_mxfp4_f[(q[2] >> shr) & 0x0F];
-    reg[3] = d * kvalues_mxfp4_f[(q[3] >> shr) & 0x0F];
+    reg = (type4) (ds * v);
 }
 
 template <typename type4x4>
