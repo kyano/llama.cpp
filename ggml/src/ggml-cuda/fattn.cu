@@ -540,6 +540,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * kv_rows = dst->src[5];
 
+    const bool kv_len_mask = ggml_cuda_fattn_mask_is_kv_len(mask, kv_rows);
+    if (mask && mask->type != GGML_TYPE_F16 && !kv_len_mask) {
+        return 1;
+    }
+
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
@@ -552,7 +557,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
         !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (kv_len_mask && t == mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -942,8 +947,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * kv_rows = dst->src[5];
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool kv_len_mask = ggml_cuda_fattn_mask_is_kv_len(mask, kv_rows);
 
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    if (mask && mask->type != GGML_TYPE_F16 && !kv_len_mask) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -956,12 +966,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    if (kv_len_mask && (Q->ne[1] != 1 || max_bias != 0.0f ||
+            mask->ne[0] != 1 || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
+            !ggml_is_contiguous(mask))) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (kv_len_mask && t == mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -1040,10 +1056,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
         // before Turing and on AMD the mma kernel does not read K/V through kv_rows
         if (kv_rows && !turing_mma_available(cc)) {
-            return BEST_FATTN_KERNEL_TILE;
+            return kv_len_mask ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
         }
         // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
+            if (kv_len_mask) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
             return Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
     }

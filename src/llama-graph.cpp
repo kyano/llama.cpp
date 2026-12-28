@@ -90,13 +90,22 @@ static bool can_reuse_attn_mask(
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
+    const bool use_kv_len = cparams.fused_kv_len && mctx->can_use_kv_len_mask(ubatch, cparams.causal_attn, attn_mask.block_uniform);
+
     bool res = true;
     res &= attn_mask.n_kv == mctx->get_n_kv();
     res &= attn_mask.rows->ne[0] == n_kv_rows;
     res &= attn_mask.rows->ne[1] == n_slices;
-    res &= attn_mask.raw->ne[0] == n_kv_rows;
-    res &= attn_mask.raw->ne[1] == n_tokens/n_slices;
-    res &= attn_mask.raw->ne[3] == n_slices;
+    res &= (attn_mask.raw->type == GGML_TYPE_I32) == use_kv_len;
+    if (use_kv_len) {
+        res &= attn_mask.raw->ne[0] == 1;
+        res &= attn_mask.raw->ne[1] == 1;
+        res &= attn_mask.raw->ne[3] == n_slices;
+    } else {
+        res &= attn_mask.raw->ne[0] == n_kv_rows;
+        res &= attn_mask.raw->ne[1] == n_tokens/n_slices;
+        res &= attn_mask.raw->ne[3] == n_slices;
+    }
 
     return res;
 }
@@ -123,9 +132,16 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
 
-        attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
-        ggml_set_input(attn_mask.raw);
-        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        const bool use_kv_len = cparams.fused_kv_len && mctx->can_use_kv_len_mask(ubatch, cparams.causal_attn, false);
+        if (use_kv_len) {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1, 1, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kv_len");
+        } else {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        }
     }
 
     return attn_mask;
@@ -3512,6 +3528,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+        if (kv_rows && kq_mask && kq_mask->type == GGML_TYPE_I32) {
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_LEN, cur, il});
+        }
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);

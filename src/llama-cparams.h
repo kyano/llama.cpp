@@ -72,6 +72,8 @@ struct llama_cparams {
     bool auto_fop;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    bool fused_kv_len;       // compact I32 [1, 1, 1, n_slices] kv_len decode mask for ggml_flash_attn_ext_rows
+    bool auto_fkvl;
     bool no_perf;
     bool op_offload;
     bool kv_unified;

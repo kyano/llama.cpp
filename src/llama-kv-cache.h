@@ -221,6 +221,8 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    bool can_use_kv_len_mask(const llama_ubatch & ubatch, bool causal_attn, bool block_uniform) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -463,6 +465,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool     can_use_kv_len_mask(const llama_ubatch & ubatch, bool causal_attn, bool block_uniform) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

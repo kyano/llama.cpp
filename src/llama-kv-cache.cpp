@@ -2176,6 +2176,48 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+bool llama_kv_cache::can_use_kv_len_mask(const llama_ubatch & ubatch, bool causal_attn, bool block_uniform) const {
+    if (n_stream != 1 || block_uniform || hparams.f_max_alibi_bias != 0.0f || hparams.n_pos_per_embd() != 1) {
+        return false;
+    }
+
+    const bool swa_prefiltered = swa_type == LLAMA_SWA_TYPE_NONE ||
+        (n_swa > 0 && (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED));
+    if (!swa_prefiltered) {
+        return false;
+    }
+
+    const uint32_t n_slices = get_n_kv_slices(ubatch);
+    if (n_slices == 0 || ubatch.n_tokens != n_slices) {
+        return false;
+    }
+
+    if (ubatch.pos == nullptr || ubatch.seq_id == nullptr) {
+        return true;
+    }
+
+    // see llama_non_causal_type
+    bool effective_causal = causal_attn;
+    if (!effective_causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        effective_causal = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!effective_causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        effective_causal = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+
+    const auto & cells = v_cells[0];
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        if (ubatch.n_seq_id[s] != 1) {
+            return false;
+        }
+        if (effective_causal && ubatch.pos[s] < cells.seq_pos_max(ubatch.seq_id[s][0])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2196,12 +2238,26 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         ggml_tensor * dst = attn_mask.raw;
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
+        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+        if (dst->type == GGML_TYPE_I32) {
+            GGML_ASSERT(rows != nullptr);
+            GGML_ASSERT(dst->ne[0] == 1 && dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == attn_mask.rows->ne[1]);
+
+            const int64_t n_rows   = attn_mask.rows->ne[0];
+            const int64_t n_stream = dst->ne[3];
+            int32_t * data = (int32_t *) dst->data;
+
+            for (int64_t s = 0; s < n_stream; ++s) {
+                data[s] = (int32_t) kv_rows_count(rows + s*n_rows, n_rows);
+            }
+            return;
+        }
+
         const uint32_t n_tokens = ubatch->n_tokens;
 
         const int64_t n_kv     = dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
-
-        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
         if (rows) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
@@ -3484,6 +3540,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+bool llama_kv_cache_context::can_use_kv_len_mask(const llama_ubatch & ubatch, bool causal_attn, bool block_uniform) const {
+    return kv->can_use_kv_len_mask(ubatch, causal_attn, block_uniform);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

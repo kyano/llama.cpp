@@ -2707,7 +2707,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 // K/V row lists and bias are not supported
-                if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+                if (op->src[5] != nullptr || (op->src[3] != nullptr && op->src[3]->type != GGML_TYPE_F16) || ggml_flash_attn_ext_has_bias(op)) {
                     return false;
                 }
 #ifdef ASCEND_310P

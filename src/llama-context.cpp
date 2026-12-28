@@ -142,6 +142,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_kv_len_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_LEN,
+    /*.name             =*/ "Flash Attention over K/V lengths",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -451,6 +457,18 @@ llama_context::llama_context(
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
+        }
+    }
+
+    {
+        cparams.fused_kv_len = false;
+
+        const char * LLAMA_KV_LEN_DISABLE = getenv("LLAMA_KV_LEN_DISABLE");
+        if (!LLAMA_KV_LEN_DISABLE) {
+            cparams.auto_fkvl = cparams.kv_offload_dir.empty();
+        } else {
+            LLAMA_LOG_INFO("%s: LLAMA_KV_LEN_DISABLE set, disabling kv_len\n", __func__);
+            cparams.auto_fkvl = false;
         }
     }
 
@@ -812,7 +830,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
                 ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
 
-            if (device_fused != device_layer && !is_cpu_accel) {
+            if (!device_fused || (device_fused != device_layer && !is_cpu_accel)) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -859,6 +877,12 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         if (kv_rows_active && cparams.n_seq_max > 1 && memory) {
             memory->set_n_kv_pad(256u * std::min<uint32_t>(64u, cparams.n_seq_max));
         }
+    }
+
+    if (cparams.auto_fkvl) {
+        cparams.fused_kv_len = kv_rows_active;
+        resolve(llm_fused_op_flash_attn_kv_len_probe, cparams.fused_kv_len);
+        cparams.auto_fkvl = false;
     }
 
     if (cparams.auto_fhc) {
@@ -4050,7 +4074,23 @@ ggml_cgraph * llama_context::graph_reserve(
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
         } else {
-            ggml_backend_sched_split_graph(sched.get(), gf);
+            bool all_fused_supported = true;
+            for (const auto & node : gf_res_reserve->get_fused_nodes()) {
+                bool any_supported = false;
+                for (const auto & backend : backends) {
+                    if (ggml_backend_supports_op(backend.get(), node.tensor)) {
+                        any_supported = true;
+                        break;
+                    }
+                }
+                if (!any_supported) {
+                    all_fused_supported = false;
+                    break;
+                }
+            }
+            if (all_fused_supported) {
+                ggml_backend_sched_split_graph(sched.get(), gf);
+            }
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);

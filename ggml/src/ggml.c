@@ -5570,9 +5570,18 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
     // TODO: check if vT can be multiplied by (k*qT)
 
+    const bool is_kv_len_mask = kv_rows != NULL && mask != NULL && mask->type == GGML_TYPE_I32;
+
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        if (is_kv_len_mask) {
+            GGML_ASSERT(q->ne[1] == 1);
+            GGML_ASSERT(max_bias == 0.0f);
+            GGML_ASSERT(ggml_is_contiguous(mask));
+            GGML_ASSERT(mask->ne[0] == 1 && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+        } else {
+            GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        }
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5582,7 +5591,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         GGML_ASSERT(q->ne[3] == v->ne[3]);
     }
 
-    if (mask) {
+    if (mask && !is_kv_len_mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
@@ -5700,10 +5709,16 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (!q || !k || !a->src[2] || !mask) {
         return false;
     }
-    if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
+    const bool is_kv_len_mask = rows != NULL && mask->type == GGML_TYPE_I32;
+    const int64_t n_kv_cols = rows ? rows->ne[0] : k->ne[1];
+    if ((!is_kv_len_mask && mask->type != GGML_TYPE_F16) || !ggml_is_contiguous(mask)) {
         return false;
     }
-    if (mask->ne[0] != (rows ? rows->ne[0] : k->ne[1]) || mask->ne[1] != q->ne[1]) {
+    if (is_kv_len_mask) {
+        if (q->ne[1] != 1 || mask->ne[0] != 1 || mask->ne[1] != 1) {
+            return false;
+        }
+    } else if (mask->ne[0] != n_kv_cols || mask->ne[1] != q->ne[1]) {
         return false;
     }
     if (mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
@@ -5735,7 +5750,7 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
-    if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
+    if (bias_idxs->ne[0] != n_kv_cols || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
     return true;
