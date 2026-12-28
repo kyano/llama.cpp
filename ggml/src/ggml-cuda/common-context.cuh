@@ -3,6 +3,7 @@
 #include "common.cuh"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -215,16 +216,56 @@ struct ggml_backend_cuda_context {
         convert_written.clear();
     }
 
+    // per-graph cache of KV_max buffers for immutable FlashAttention input masks
+    struct fattn_kv_max_entry {
+        const void * mask_data = nullptr;
+        int64_t      ne30      = 0;
+        int64_t      ne31      = 0;
+        int64_t      ne33      = 0;
+        int64_t      s31       = 0;
+        int64_t      s33       = 0;
+        int64_t      n_kv_cols = 0;
+        int64_t      ne01      = 0;
+        int64_t      ne03      = 0;
+        int          ncols1    = 0;
+        int        * d_ptr     = nullptr;
+        size_t       cap_ints  = 0;
+    };
+    std::vector<fattn_kv_max_entry> fattn_kv_max_cache;
+    size_t                          fattn_kv_max_used = 0;
+
+    void fattn_kv_max_cache_clear() {
+        fattn_kv_max_used = 0;
+    }
+
+    void fattn_kv_max_cache_free();
+
+    int * fattn_kv_max_cache_get(
+            const void * mask_data,
+            int64_t ne30, int64_t ne31, int64_t ne33,
+            int64_t s31, int64_t s33,
+            int64_t n_kv_cols, int64_t ne01, int64_t ne03,
+            int ncols1, size_t ne_ints, bool & hit);
+
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from graph key to cuda_graph - allows multiple graphs per context
+    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe) or across shapes
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+
+    static constexpr size_t CUDA_GRAPH_UID_CACHE_SIZE = 512;
+    struct cuda_graph_uid_entry {
+        uint64_t uid = 0;
+        uint64_t key = 0;
+    };
+    cuda_graph_uid_entry cuda_graph_uid_cache[CUDA_GRAPH_UID_CACHE_SIZE] = {};
+    std::unordered_map<const ggml_tensor *, uint32_t> cuda_graph_tensor_ids_scratch;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
+    std::atomic<uint64_t> pool_generation{0};
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(uint64_t graph_key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)

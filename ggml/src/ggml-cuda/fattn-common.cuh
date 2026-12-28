@@ -806,6 +806,7 @@ void launch_fattn(
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+    const int * kv_max_ptr = nullptr;
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -830,6 +831,7 @@ void launch_fattn(
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        kv_max_ptr = KV_max.ptr;
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
@@ -942,11 +944,27 @@ void launch_fattn(
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
-        KV_max.alloc(ne_KV_max);
-        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
-        CUDA_CHECK(cudaGetLastError());
+        int * dst_kv_max = nullptr;
+        bool  kv_max_hit = false;
+        if (mask->op == GGML_OP_NONE && ctx.curr_stream_no == 0) {
+            dst_kv_max = ctx.fattn_kv_max_cache_get(
+                mask->data,
+                mask->ne[0], mask->ne[1], mask->ne[3],
+                s31, s33, n_kv_cols, Q->ne[1], Q->ne[3],
+                ncols1, (size_t) ne_KV_max, kv_max_hit);
+        }
+        if (dst_kv_max == nullptr) {
+            dst_kv_max = KV_max.alloc(ne_KV_max);
+            kv_max_hit = false;
+        }
+        kv_max_ptr = dst_kv_max;
+
+        if (!kv_max_hit) {
+            ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+            launch_fattn_mask_to_KV_max<ncols1>(launch_params,
+                (const half2 *) mask->data, dst_kv_max, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     // K/V are shared by all slices when read through kv_rows
@@ -1077,7 +1095,7 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        kv_max_ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,

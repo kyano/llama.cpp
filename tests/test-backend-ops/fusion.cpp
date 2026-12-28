@@ -4779,7 +4779,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
     for (int64_t d_conv : {3, 4, 7, 9}) {
-        for (int64_t d_inner : {1024, 1536, 2048}) {
+        for (int64_t d_inner : {64, 1024, 1536, 2048}) {
             for (bool fuse_bias : {false, true}) {
                 // short token path (n_t <= 32)
                 test_cases.emplace_back(new test_ssm_conv_bias_silu(
@@ -5323,6 +5323,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // conv state + store + ssm_conv + silu fusion (including multi-tile prompt lengths > 64)
     for (bool keep : { true, false }) {
+        test_cases.emplace_back(new test_ssm_conv_state(64,    1, 1, true, keep));
+        test_cases.emplace_back(new test_ssm_conv_state(192,   4, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, true, keep));
@@ -5334,6 +5336,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t Ts : { 1, 2, 8, 32, 40, 130, 512 }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
+    test_cases.emplace_back(new test_ssm_conv_state(64,    4, 1, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(192,   3, 5, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
     // BF16 x: the state is cast to BF16 before the concat; the stored window is exact, so it is also checked alone

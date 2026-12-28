@@ -57,10 +57,27 @@ struct ggml_cuda_graph {
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-        void *   extra_data;
+        void *                node_src_data_ptrs[GGML_MAX_SRC];
+        int64_t               node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+        size_t                node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        ggml_type             node_src_type[GGML_MAX_SRC];
+        ggml_op               node_src_op[GGML_MAX_SRC];
+        int32_t               node_src_flags[GGML_MAX_SRC];
+        size_t                node_src_view_offs[GGML_MAX_SRC];
+        uint32_t              node_src_view_src_id[GGML_MAX_SRC];
+        void *                node_src_view_src_data[GGML_MAX_SRC];
+        uint64_t              node_src_op_params_hash[GGML_MAX_SRC];
+        void *                node_src_extra[GGML_MAX_SRC];
+        ggml_backend_buffer_t node_src_buffer[GGML_MAX_SRC];
+        void *                node_view_src_data;
+        ggml_backend_buffer_t node_view_src_buffer;
+        int64_t               node_view_src_ne[GGML_MAX_DIMS];
+        size_t                node_view_src_nb[GGML_MAX_DIMS];
+        ggml_type             node_view_src_type;
+        size_t                node_view_src_view_offs;
+        uint32_t              node_view_src_parent_id;
+        int32_t               use_count;
+        void *                extra_data;
     };
     std::vector<node_properties> node_props;
 
