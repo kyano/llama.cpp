@@ -185,6 +185,11 @@ else()
         set(XC_FLAGS -O3)
     endif()
 
+    # bf16 support is a runtime device property; on older toolchains the __METAL_VERSION__ < 310 guard in kernels/common.h drops these kernels
+    if (GGML_METAL_HAS_BF16)
+        list   (APPEND XC_FLAGS -DGGML_METAL_HAS_BF16)
+    endif()
+
     execute_process(COMMAND xcrun -sdk ${METAL_SDK} --show-sdk-version OUTPUT_VARIABLE METAL_SDK_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
     if (METAL_SDK_VERSION VERSION_GREATER_EQUAL 26.0)
         set(GGML_METAL_HAS_TENSOR_LIB ON)
@@ -234,6 +239,8 @@ else()
         set(METAL_OS_MIN_TENSOR 26.0)
         if (METAL_OS_MIN VERSION_GREATER 26.0)
             set(METAL_OS_MIN_TENSOR ${METAL_OS_MIN})
+        elseif (CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER 26.0)
+            set(METAL_OS_MIN_TENSOR ${CMAKE_OSX_DEPLOYMENT_TARGET})
         endif()
         set(XC_FLAGS_TENSOR ${XC_FLAGS} -mtargetos=${GGML_METAL_TARGET_OS}${METAL_OS_MIN_TENSOR}${METAL_TARGET_SIM})
         add_custom_command(

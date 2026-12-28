@@ -478,6 +478,17 @@ function(npm_build out_var)
         endif()
     endif()
 
+    # npm audit fix exits non-zero also when some advisories have no in-range fix; that is expected
+    message(STATUS "UI: running npm audit fix")
+    execute_process(
+        COMMAND ${NPM_EXECUTABLE} audit fix
+        WORKING_DIRECTORY "${WORK_DIR}"
+        ERROR_VARIABLE  err
+    )
+    if(err)
+        message(STATUS "  stderr: ${err}")
+    endif()
+
     file(MAKE_DIRECTORY "${DIST_DIR}")
 
     ui_build_options(options)
