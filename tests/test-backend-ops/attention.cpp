@@ -884,6 +884,163 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+struct test_flash_attn_ext_bias_rel_pos : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_stream;
+    const int64_t n_bins;
+    const bool kv_rows;
+    const bool sinks;
+    const ggml_type type_KV;
+    const float logit_softcap;
+    const bool mask_row;
+    const bool causal;
+
+    std::vector<int32_t> rows;
+    std::vector<int64_t> visible;
+
+    std::string vars() override {
+        return VARS_TO_STR13(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_bias_rel_pos(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
+                                     int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * r = nullptr;
+        if (kv_rows) {
+            r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_stream);
+            ggml_set_name(r, "r");
+        }
+
+        ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
+        ggml_set_name(bias, "bias");
+
+        ggml_tensor * pos_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_stream);
+        ggml_set_name(pos_k, "pos_k");
+
+        ggml_tensor * pos_q = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb*n_stream);
+        ggml_set_name(pos_q, "pos_q");
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_rel_pos_bias(out, bias, pos_k, pos_q);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x2B1A);
+
+        rows.assign(kv*n_stream, -1);
+        if (kv_rows) {
+            std::vector<int32_t> order(2*kv);
+            for (int64_t s = 0; s < n_stream; ++s) {
+                for (int64_t i = 0; i < 2*kv; ++i) {
+                    order[i] = i;
+                }
+                std::shuffle(order.begin(), order.end(), gen);
+                for (int64_t i = 0; i < kv; ++i) {
+                    rows[s*kv + i] = i % 19 == 7 ? -1 : order[i];
+                }
+            }
+        }
+
+        visible.assign(nb*n_stream, kv);
+        if (causal) {
+            for (int64_t s = 0; s < n_stream; ++s) {
+                for (int64_t j = 0; j < nb; ++j) {
+                    const int64_t v = kv/4 + (j + 1)*(3*kv/4)/nb - 37*s;
+                    visible[s*nb + j] = std::max<int64_t>(1, std::min<int64_t>(kv, v));
+                }
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<float> f(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t j = 0; j < nb; ++j) {
+                        for (int64_t i = 0; i < kv; ++i) {
+                            const bool masked = (kv_rows && rows[s*kv + i] < 0) || (mask_row && j == 0);
+                            if (causal) {
+                                f[(s*nb + j)*kv + i] = masked || i >= visible[s*nb + j] ? -INFINITY : 0.0f;
+                                continue;
+                            }
+                            const bool drop = (i + 3*j + 5*s) % 11 == 0;
+                            f[(s*nb + j)*kv + i] = masked || drop ? -INFINITY : dis(gen);
+                        }
+                    }
+                }
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "pos_k") == 0) {
+                std::vector<int32_t> pk(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        if ((kv_rows && rows[s*kv + i] < 0) || (!causal && i % 23 == 5)) {
+                            pk[s*kv + i] = -1;
+                        } else {
+                            pk[s*kv + i] = (int32_t) (i + 13*s);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, pk.data(), 0, pk.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pos_q") == 0) {
+                std::vector<int32_t> pq(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t j = 0; j < nb; ++j) {
+                        if (causal) {
+                            pq[s*nb + j] = (int32_t) (visible[s*nb + j] - 1 + 13*s);
+                        } else {
+                            // mix positions across [0, kv) so keys hit dist < 0, in-window, and dist >= n_bins - 1
+                            pq[s*nb + j] = (int32_t) ((j*17 + s*29) % kv + 13*s);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, pq.data(), 0, pq.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "bias") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_LIGHTNING_INDEXER
 struct test_lightning_indexer : public test_case {
     const int64_t hsk; // indexer K head size
@@ -1877,9 +2034,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int64_t nb : {1, 7, 65}) {
             for (int64_t n_stream : {1, 2}) {
                 test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, n_stream, 17, kv_rows));
+                test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 6, 768, nb, n_stream, 1025, kv_rows));
             }
         }
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, kv_rows, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 8, 6, 768, 65, 2, 1025, kv_rows, false));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, kv_rows));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, GGML_TYPE_F8_E4M3));
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
@@ -1924,16 +2083,37 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1000, 65, 2, 17, false, true, GGML_TYPE_F16, 10.0f, true));
-    // on Turing and newer GQA 12 uses MMA tiles of 8 Q heads and pads the second group, 4 queries stay on the tile kernel
+    // on Turing and newer GQA 12 uses MMA tiles of 8 Q heads and pads the second group
     for (int64_t nb : {4, 65}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 12, 768, nb, 2, 17));
     }
-    // at the 64 column MMA cutoff on Turing and newer: GQA 2 in groups of 2 (also with a fully masked query), GQA 3 pads 1 of 4 Q heads, GQA 12 pads the second group of 8
+    // at the 64 column cutoff on Turing and newer: GQA 2 in groups of 2 (also with a fully masked query), GQA 3 pads 1 of 4 Q heads, GQA 12 pads the second group of 8
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2,  2, 768, 32, 2, 17));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2,  2, 768, 32, 2, 17, false, true, GGML_TYPE_F16, 10.0f, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2,  3, 768, 16, 2, 17));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 1, 12, 768,  8, 2, 17));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 12, 768,  8, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
+    // n_batch >= 1024 exercises scan_mask (KV_max) with indexed bias
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1024, 1024, 1, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+
+    // flash attention with 1D relative-position bias (pos_k + pos_q)
+    for (bool kv_rows : {false, true}) {
+        for (int64_t nb : {1, 64}) {
+            for (int64_t n_stream : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3, 768, nb, n_stream,   17, kv_rows, true,  GGML_TYPE_F16, 0.0f, false, false));
+                test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3, 768, nb, n_stream, 1025, kv_rows, true,  GGML_TYPE_F16, 0.0f, false, true));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos( 64, 2, 3,  768,   64, 2,   17, kv_rows, false, GGML_TYPE_F16,  0.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  768,    1, 1,   17, kv_rows, true,  GGML_TYPE_F8_E4M3));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  768,   64, 2,   17, kv_rows, true,  GGML_TYPE_Q8_0, 0.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  768,   64, 2,   17, kv_rows, true,  GGML_TYPE_Q4_0, 0.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  700,    7, 2,   17, kv_rows, true,  GGML_TYPE_Q4_0, 0.0f, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  768,    7, 2,   17, kv_rows, true,  GGML_TYPE_F16, 10.0f, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3,  768,    7, 2,    1, kv_rows, false, GGML_TYPE_F16,  0.0f, true,  false));
+        // n_batch = 1024 exercises scan_mask (KV_max) with 1D rel-pos bias
+        test_cases.emplace_back(new test_flash_attn_ext_bias_rel_pos(128, 2, 3, 1024, 1024, 1,   33, kv_rows, true,  GGML_TYPE_F16,  0.0f, false, true));
+    }
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));

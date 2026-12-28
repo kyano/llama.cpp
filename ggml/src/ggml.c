@@ -5696,7 +5696,7 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (!ggml_flash_attn_ext_has_bias(a)) {
-        return a->src[7] == NULL;
+        return a->src[7] == NULL && a->src[8] == NULL;
     }
 
     const struct ggml_tensor * q         = a->src[0];
@@ -5705,6 +5705,7 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     const struct ggml_tensor * rows      = a->src[5];
     const struct ggml_tensor * bias      = a->src[6];
     const struct ggml_tensor * bias_idxs = a->src[7];
+    const struct ggml_tensor * pos_q     = a->src[8];
 
     if (!q || !k || !a->src[2] || !mask) {
         return false;
@@ -5733,6 +5734,9 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     }
 
     if (!bias_idxs) {
+        if (pos_q) {
+            return false;
+        }
         // TODO: support dense bias in the backends
         GGML_ASSERT(false);
         return false;
@@ -5750,6 +5754,18 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
+    if (pos_q) {
+        if (bias_idxs->ne[0] != n_kv_cols || bias_idxs->ne[1] != q->ne[3]) {
+            return false;
+        }
+        if (pos_q->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos_q) || !ggml_is_vector(pos_q)) {
+            return false;
+        }
+        if (pos_q->ne[0] != bias->ne[2]) {
+            return false;
+        }
+        return true;
+    }
     if (bias_idxs->ne[0] != n_kv_cols || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
@@ -5763,6 +5779,19 @@ void ggml_flash_attn_ext_set_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     a->src[6] = bias;
     a->src[7] = bias_idxs;
+    a->src[8] = NULL;
+    GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
+
+void ggml_flash_attn_ext_set_rel_pos_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * bias,
+        struct ggml_tensor * pos_k,
+        struct ggml_tensor * pos_q) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    a->src[6] = bias;
+    a->src[7] = pos_k;
+    a->src[8] = pos_q;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
 }
 

@@ -12,9 +12,10 @@ constant int32_t FC_flash_attn_ext_vec_ns10 [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_ns20 [[function_constant(FC_FLASH_ATTN_EXT_VEC + 21)]];
 constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 22)]];
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
-constant bool    FC_flash_attn_ext_vec_has_sparse   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
-constant bool    FC_flash_attn_ext_vec_has_rows     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
-constant bool    FC_flash_attn_ext_vec_has_bias_idx [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool    FC_flash_attn_ext_vec_has_sparse       [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+constant bool    FC_flash_attn_ext_vec_has_rows         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_bias_idx     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool    FC_flash_attn_ext_vec_has_bias_rel_pos [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -63,6 +64,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * idx,
         device const char * bias,
         device const char * bias_idxs,
+        device const char * pos_q,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -441,7 +443,8 @@ kernel void kernel_flash_attn_ext_vec(
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
                        !FC_flash_attn_ext_vec_has_bias &&
-                       !FC_flash_attn_ext_vec_has_bias_idx) {
+                       !FC_flash_attn_ext_vec_has_bias_idx &&
+                       !FC_flash_attn_ext_vec_has_bias_rel_pos) {
                         ss[qq*C + col] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + col]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -452,17 +455,29 @@ kernel void kernel_flash_attn_ext_vec(
 
                         float mv = (float) sm[qq*C + col];
 
-                        if (FC_flash_attn_ext_vec_has_bias_idx) {
+                        if (FC_flash_attn_ext_vec_has_bias_idx || FC_flash_attn_ext_vec_has_bias_rel_pos) {
                             const int q_row = iq1*Q + qq;
                             const int k_col = FC_flash_attn_ext_vec_has_sparse ? spidx[col] : (ic_orig + col);
 
                             if (q_row < args.ne01 && k_col >= 0 && (FC_flash_attn_ext_vec_has_sparse || k_col < args.ne11)) {
                                 const int64_t q_flat = (int64_t) iq3*args.ne01 + q_row;
 
-                                device const float   * bias_row = (device const float   *) bias      + (q_flat*args.ne02 + iq2)*args.n_bins;
-                                device const int32_t * bins     = (device const int32_t *) bias_idxs + q_flat*args.ne30;
+                                device const float * bias_row = (device const float *) bias + (q_flat*args.ne02 + iq2)*args.n_bins;
 
-                                mv += bias_row[bins[k_col]];
+                                if (FC_flash_attn_ext_vec_has_bias_rel_pos) {
+                                    const int32_t pq = ((device const int32_t *) pos_q)[q_flat];
+                                    device const int32_t * pos_k_row = (device const int32_t *) bias_idxs + (int64_t) iq3*args.ne30;
+
+                                    const int32_t pk   = pos_k_row[k_col];
+                                    const int64_t dist = pk >= 0 ? (int64_t) pq - (int64_t) pk : -1;
+                                    const int32_t bin  = (dist >= 0 && dist < args.n_bins - 1) ? (int32_t) dist : (args.n_bins - 1);
+
+                                    mv += bias_row[bin];
+                                } else {
+                                    device const int32_t * bins = (device const int32_t *) bias_idxs + q_flat*args.ne30;
+
+                                    mv += bias_row[bins[k_col]];
+                                }
                             }
                         }
 

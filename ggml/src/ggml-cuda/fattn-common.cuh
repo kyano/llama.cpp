@@ -31,6 +31,10 @@ static __device__ __forceinline__ float fattn_limit_KQ_sum(const float KQ_max, c
     return KQ_sum > FATTN_KQ_SUM_LIMIT ? KQ_max + 0.69314718f : KQ_max;
 }
 
+static inline bool ggml_cuda_fattn_has_table_bias(const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_bias_is_indexed(dst) || ggml_flash_attn_ext_bias_is_rel_pos(dst);
+}
+
 static inline bool ggml_cuda_fattn_mask_is_kv_len(const ggml_tensor * mask, const ggml_tensor * kv_rows) {
     return kv_rows != nullptr && mask != nullptr && mask->type == GGML_TYPE_I32;
 }
@@ -38,13 +42,17 @@ static inline bool ggml_cuda_fattn_mask_is_kv_len(const ggml_tensor * mask, cons
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
+    const int32_t * pos_q;
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
     uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
 
-    __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+    __device__ fattn_bias_indexed for_head(int64_t sequence, int64_t first_query, int head) const {
+        if (pos_q != nullptr) {
+            return {bias + first_query*query_stride + head*n_bins, bias_idxs + sequence*n_keys, pos_q + first_query, n_bins, n_keys, query_stride, gqa_ratio};
+        }
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, nullptr, n_bins, n_keys, query_stride, gqa_ratio};
     }
 
     __device__ float add_bin(float mask, int query, int bin) const {
@@ -52,6 +60,12 @@ struct fattn_bias_indexed {
     }
 
     __device__ float add(float mask, int query, int key) const {
+        if (pos_q != nullptr) {
+            const int32_t pk  = bias_idxs[key];
+            const int64_t d   = pk >= 0 ? (int64_t) pos_q[query] - (int64_t) pk : -1;
+            const int64_t bin = (d >= 0 && d < n_bins - 1) ? d : (n_bins - 1);
+            return mask + bias[query*query_stride + bin];
+        }
         return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
 };
@@ -779,9 +793,11 @@ void launch_fattn(
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
 
-    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const bool bias_indexed = ggml_cuda_fattn_has_table_bias(dst);
+    const bool bias_rel_pos = ggml_flash_attn_ext_bias_is_rel_pos(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+    const ggml_tensor * pos_q     = bias_rel_pos ? dst->src[8] : nullptr;
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -938,7 +954,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && !kv_len_mask && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !use_sparse && !kv_len_mask && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (kv_len_mask) {
         kv_max_ptr = (const int *) mask->data;
@@ -1121,6 +1137,7 @@ void launch_fattn(
         mask_f16 ? int64_t(mask_f16->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           bias_rel_pos ? (const int32_t *) pos_q->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,

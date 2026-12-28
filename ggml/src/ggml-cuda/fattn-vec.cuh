@@ -111,7 +111,7 @@ static __global__ void flash_attn_ext_vec(
 
     const int sequence = blockIdx.z / ne02;
     const int head = blockIdx.z - sequence*ne02;
-    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head) : bias;
+    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(sequence, int64_t(sequence)*ne01.z, head) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += s03*sequence + s02* head              + s01*ic0;
     K += s13*sequence + s12*(head / gqa_ratio);
@@ -592,7 +592,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         }
     }
     if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
-        if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        if (ggml_cuda_fattn_has_table_bias(dst)) {
             fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true>
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }

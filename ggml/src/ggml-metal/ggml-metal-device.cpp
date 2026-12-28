@@ -2078,6 +2078,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         bool    has_scap,
         bool    has_kvpad,
         bool    has_bias_idx,
+        bool    has_bias_rel_pos,
         int32_t nsg,
         enum ggml_type kv_type,
         int32_t ns10,
@@ -2101,7 +2102,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             dk,
             dv);
 
-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bidx=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
+    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bidx=%d_brel=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
             base,
             has_mask,
             has_sinks,
@@ -2109,6 +2110,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             has_scap,
             has_kvpad,
             has_bias_idx,
+            has_bias_rel_pos,
             bc_mask,
             ns10,
             ns20,
@@ -2118,12 +2120,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, has_mask,     FC_FLASH_ATTN_EXT + 0);
-        ggml_metal_cv_set_bool(cv, has_sinks,    FC_FLASH_ATTN_EXT + 1);
-        ggml_metal_cv_set_bool(cv, has_bias,     FC_FLASH_ATTN_EXT + 2);
-        ggml_metal_cv_set_bool(cv, has_scap,     FC_FLASH_ATTN_EXT + 3);
-        ggml_metal_cv_set_bool(cv, has_kvpad,    FC_FLASH_ATTN_EXT + 4);
-        ggml_metal_cv_set_bool(cv, has_bias_idx, FC_FLASH_ATTN_EXT + 5);
+        ggml_metal_cv_set_bool(cv, has_mask,         FC_FLASH_ATTN_EXT + 0);
+        ggml_metal_cv_set_bool(cv, has_sinks,        FC_FLASH_ATTN_EXT + 1);
+        ggml_metal_cv_set_bool(cv, has_bias,         FC_FLASH_ATTN_EXT + 2);
+        ggml_metal_cv_set_bool(cv, has_scap,         FC_FLASH_ATTN_EXT + 3);
+        ggml_metal_cv_set_bool(cv, has_kvpad,        FC_FLASH_ATTN_EXT + 4);
+        ggml_metal_cv_set_bool(cv, has_bias_idx,     FC_FLASH_ATTN_EXT + 5);
+        ggml_metal_cv_set_bool(cv, has_bias_rel_pos, FC_FLASH_ATTN_EXT + 6);
 
         ggml_metal_cv_set_bool(cv, bc_mask, FC_FLASH_ATTN_EXT + 10);
 
@@ -2192,6 +2195,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         bool    has_sparse,
         bool    has_rows,
         bool    has_bias_idx,
+        bool    has_bias_rel_pos,
         int32_t nqpsg,
         int32_t ne,
         int32_t nsg,
@@ -2221,7 +2225,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             dv,
             qne_suffix);
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_bidx=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_bidx=%d_brel=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
             base,
             has_mask,
             has_sinks,
@@ -2231,6 +2235,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             has_sparse,
             has_rows,
             has_bias_idx,
+            has_bias_rel_pos,
             ns10,
             ns20,
             nsg, nwg);
@@ -2239,14 +2244,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, has_mask,     FC_FLASH_ATTN_EXT_VEC + 0);
-        ggml_metal_cv_set_bool(cv, has_sinks,    FC_FLASH_ATTN_EXT_VEC + 1);
-        ggml_metal_cv_set_bool(cv, has_bias,     FC_FLASH_ATTN_EXT_VEC + 2);
-        ggml_metal_cv_set_bool(cv, has_scap,     FC_FLASH_ATTN_EXT_VEC + 3);
-        ggml_metal_cv_set_bool(cv, has_kvpad,    FC_FLASH_ATTN_EXT_VEC + 4);
-        ggml_metal_cv_set_bool(cv, has_sparse,   FC_FLASH_ATTN_EXT_VEC + 5);
-        ggml_metal_cv_set_bool(cv, has_rows,     FC_FLASH_ATTN_EXT_VEC + 6);
-        ggml_metal_cv_set_bool(cv, has_bias_idx, FC_FLASH_ATTN_EXT_VEC + 7);
+        ggml_metal_cv_set_bool(cv, has_mask,         FC_FLASH_ATTN_EXT_VEC + 0);
+        ggml_metal_cv_set_bool(cv, has_sinks,        FC_FLASH_ATTN_EXT_VEC + 1);
+        ggml_metal_cv_set_bool(cv, has_bias,         FC_FLASH_ATTN_EXT_VEC + 2);
+        ggml_metal_cv_set_bool(cv, has_scap,         FC_FLASH_ATTN_EXT_VEC + 3);
+        ggml_metal_cv_set_bool(cv, has_kvpad,        FC_FLASH_ATTN_EXT_VEC + 4);
+        ggml_metal_cv_set_bool(cv, has_sparse,       FC_FLASH_ATTN_EXT_VEC + 5);
+        ggml_metal_cv_set_bool(cv, has_rows,         FC_FLASH_ATTN_EXT_VEC + 6);
+        ggml_metal_cv_set_bool(cv, has_bias_idx,     FC_FLASH_ATTN_EXT_VEC + 7);
+        ggml_metal_cv_set_bool(cv, has_bias_rel_pos, FC_FLASH_ATTN_EXT_VEC + 8);
 
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT_VEC + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);

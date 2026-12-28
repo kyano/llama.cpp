@@ -4475,13 +4475,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
-    // past read in place from the state cell
+    // past read in place from the state cell (Ts > 64 uses deferred state store and adaptive run)
     for (int64_t H : { 0, 8 }) {
-        for (int64_t Ts : { 1, 3, 33 }) {
+        for (int64_t Ts : { 1, 3, 33, 65, 130 }) {
             for (int64_t S : { 1, 2 }) {
                 test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, true));
             }
         }
+    }
+    test_cases.emplace_back(new test_short_conv(1024,  65, 1, 0, 0, false, 4, true));
+    test_cases.emplace_back(new test_short_conv(1024, 130, 2, 8, 0, false, 4, true));
+    test_cases.emplace_back(new test_short_conv( 128, 130, 1, 0, 0, false, 4, true));
+    test_cases.emplace_back(new test_short_conv( 128, 130, 2, 4, 0, true,  4, true));
+    for (int64_t K : { 2, 8 }) {
+        test_cases.emplace_back(new test_short_conv(256, 70, 2, 4, 0, true, K, true));
     }
     for (int64_t T : { 1, 3 }) {
         for (int64_t Q : { 1, 3, 4 }) {
@@ -4514,21 +4521,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 rows of cur that start 4 bytes (scalar path) and 8 bytes (vector path) off a 16 byte boundary
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 2, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 4, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
-    for (int64_t T : { 1, 4, 8 }) {
+    for (int64_t T : { 1, 4, 8, 16 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {
-        for (int64_t T : { 1, 4 }) {
+        for (int64_t T : { 1, 4, 16 }) {
             test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, views));
         }
         test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, views));
     }
     // dst is cur itself, with msg contiguous or a strided view
     for (int views : { 0, 1 }) {
-        test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
+        for (int64_t T : { 4, 16 }) {
+            test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, views, true));
+        }
     }
 
     for (int64_t n_tokens : { 1, 7, 257 }) {

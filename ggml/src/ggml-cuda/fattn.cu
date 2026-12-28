@@ -453,6 +453,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
     return false;
 #else
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        return false;
+    }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -553,9 +556,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
+    // a mask with a head dimension is not shared by the Q heads of a K/V head; table bias supports head grouping only on NVIDIA Turing+
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
-        !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
+        (!ggml_cuda_fattn_has_table_bias(dst) || (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type) || (kv_len_mask && t == mask)) {
             continue;
@@ -947,9 +950,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * kv_rows = dst->src[5];
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool bias_table  = ggml_cuda_fattn_has_table_bias(dst);
     const bool kv_len_mask = ggml_cuda_fattn_mask_is_kv_len(mask, kv_rows);
 
-    if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    if (ggml_flash_attn_ext_has_bias(dst) && !bias_table) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -1043,8 +1047,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
-    if (bias_indexed) {
+    // the mma, tile and vec kernels implement the indexed and rel-pos bias
+    if (bias_table) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
@@ -1054,16 +1058,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // before Turing and on AMD the mma kernel does not read K/V through kv_rows
-        if (kv_rows && !turing_mma_available(cc)) {
-            return kv_len_mask ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
-        }
-        // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
-        if (volta_mma_available(cc) || turing_mma_available(cc)) {
-            if (kv_len_mask) {
-                return BEST_FATTN_KERNEL_MMA_F16;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
+            if (!kv_len_mask && ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst) &&
+                    Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) < 64) {
+                return BEST_FATTN_KERNEL_TILE;
             }
-            return Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        if (kv_len_mask) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // before Turing and on AMD the mma kernel does not read K/V through kv_rows
+        if (kv_rows) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        // without Q head grouping Volta tensor cores are only faster for sufficiently large matrices
+        if (volta_mma_available(cc)) {
+            return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
     }
 
@@ -1112,8 +1123,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    // the vec kernel cases with an indexed bias are selected above
-    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // the vec kernel cases with a table bias are selected above
+    const bool can_use_vector_kernel = !bias_table && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {

@@ -855,6 +855,11 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
+    // key positions per slice for 1D rel-pos bias, -1 for empty or padded cells
+    ggml_tensor * self_pos_k       = nullptr; // I32 [n_kv,     n_slices]
+    ggml_tensor * self_pos_k_swa   = nullptr; // I32 [n_kv_swa, n_slices_swa]
+    ggml_tensor * self_pos_q       = nullptr; // I32 [n_batch]
+
     // distance from the token to the cell, extent for the empty, future and more distant cells
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
@@ -1425,8 +1430,10 @@ struct llm_graph_context {
                 int64_t   n_kv_max,
                   float   kq_scale,
                     int   il,
-            ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * k_scale    = nullptr,
+            ggml_tensor * v_scale    = nullptr,
+            ggml_tensor * bias_pos_k = nullptr,
+            ggml_tensor * bias_pos_q = nullptr) const;
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 
@@ -1625,6 +1632,7 @@ struct llm_graph_context {
 
     // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
+            ggml_tensor * inp_pos,
             uint32_t extent,
             uint32_t extent_swa) const;
 

@@ -3138,7 +3138,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             for (const ggml_tensor * t : { depth_mix.stack, depth_mix.cur, depth_mix.query }) {
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), depth_mix.dst);
             }
+            if (depth_mix.out_norm_w != nullptr) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(depth_mix.out_norm_w), depth_mix.dst);
+            }
             i += n - 1;
+            continue;
+        }
+
+        if (int skip = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i, params)) {
+            i += skip;
             continue;
         }
 
@@ -3320,6 +3328,17 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
+
+        if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_CONCAT) {
+            ggml_cuda_depth_mix_match depth_mix;
+            if (const int n = ggml_cuda_match_depth_mix(cgraph, i, depth_mix)) {
+                if (depth_mix.out_norm_w != nullptr) {
+                    register_producer(i, i + n - 1);
+                }
+                i += n - 1;
+                continue;
+            }
+        }
 
         if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_rms_norm_mul_add_rms_norm_mul(cgraph, i)) {
             register_producer(i, i + 4);

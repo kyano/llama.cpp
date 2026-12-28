@@ -127,7 +127,15 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
         return false;
     }
 
-    return a->src[7] != NULL;
+    return a->src[7] != NULL && a->src[8] == NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_rel_pos(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+
+    return a->src[7] != NULL && a->src[8] != NULL;
 }
 
 static inline float ggml_compute_softplus_f32(float input) {

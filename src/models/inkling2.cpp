@@ -313,10 +313,10 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
-    inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
+    ggml_tensor * inp_pos = build_inp_pos();
+    inp  = build_inp_mem_hybrid_iswa_rel(inp_pos, hparams.n_relative_extent, hparams.n_swa);
     recr = inp->get_recr();
 
-    ggml_tensor * inp_pos = build_inp_pos();
     inp_out_ids = build_inp_out_ids();
 
     ggml_tensor * cur = build_inp_embd(model.tok_embd);

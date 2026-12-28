@@ -325,6 +325,98 @@ static void verify_attn_mask(
     }
 }
 
+static void verify_relative_pos(
+        const llama_kv_cache & kv,
+        const llama_ubatch & ubatch,
+        int64_t n_kv,
+        int64_t n_slices,
+        bool use_rows,
+        uint32_t extent) {
+    GGML_ASSERT(ubatch.n_tokens % n_slices == 0);
+    const int64_t n_tps = ubatch.n_tokens / n_slices;
+
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * dst_t  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, ubatch.n_tokens);
+    ggml_tensor * rows_t = use_rows ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, n_slices) : nullptr;
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(buf != nullptr);
+
+    int32_t * dst_data = static_cast<int32_t *>(dst_t->data);
+    std::fill_n(dst_data, n_kv * ubatch.n_tokens, -777);
+
+    llm_attn_mask attn_mask = {};
+    attn_mask.rows = rows_t;
+    attn_mask.n_kv = (uint32_t) n_kv;
+
+    if (use_rows) {
+        std::fill_n(static_cast<int32_t *>(rows_t->data), n_kv * n_slices, -777);
+        kv.set_input_attn_mask(attn_mask, &ubatch, true);
+    }
+
+    kv.set_input_relative_pos(dst_t, attn_mask, &ubatch, extent);
+
+    const int32_t * rows_all = use_rows ? static_cast<const int32_t *>(rows_t->data) : nullptr;
+    const auto &    cells    = kv.get_cells(0);
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const int32_t * rows = rows_all ? rows_all + (i / n_tps) * n_kv : nullptr;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const int32_t cell     = rows ? rows[j] : (int32_t) j;
+            const int64_t distance = (cell < 0 || cells.is_empty(cell)) ? -1 : int64_t(ubatch.pos[i]) - cells.pos_get(cell);
+            const int32_t expected = (distance >= 0 && distance < int64_t(extent)) ? (int32_t) distance : (int32_t) extent;
+            GGML_ASSERT(dst_data[i * n_kv + j] == expected);
+        }
+    }
+}
+
+static void verify_pos_k(
+        const llama_kv_cache & kv,
+        const llama_ubatch & ubatch,
+        int64_t n_kv,
+        int64_t n_slices,
+        bool use_rows) {
+    GGML_ASSERT(ubatch.n_tokens % n_slices == 0);
+    const int64_t n_tps = ubatch.n_tokens / n_slices;
+
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * dst_t  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, n_slices);
+    ggml_tensor * rows_t = use_rows ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, n_slices) : nullptr;
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(buf != nullptr);
+
+    int32_t * dst_data = static_cast<int32_t *>(dst_t->data);
+    std::fill_n(dst_data, n_kv * n_slices, -777);
+
+    llm_attn_mask attn_mask = {};
+    attn_mask.rows = rows_t;
+    attn_mask.n_kv = (uint32_t) n_kv;
+
+    if (use_rows) {
+        std::fill_n(static_cast<int32_t *>(rows_t->data), n_kv * n_slices, -777);
+        kv.set_input_attn_mask(attn_mask, &ubatch, true);
+    }
+
+    kv.set_input_pos_k(dst_t, attn_mask, &ubatch);
+
+    const int32_t * rows_all = use_rows ? static_cast<const int32_t *>(rows_t->data) : nullptr;
+
+    for (int64_t s = 0; s < n_slices; ++s) {
+        const auto &    cells = kv.get_cells(ubatch.seq_id[s * n_tps][0]);
+        const int32_t * rows  = rows_all ? rows_all + s * n_kv : nullptr;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const int32_t cell     = rows ? rows[j] : (int32_t) j;
+            const int32_t expected = (cell < 0 || cells.is_empty(cell)) ? -1 : (int32_t) cells.pos_get(cell);
+            GGML_ASSERT(dst_data[s * n_kv + j] == expected);
+        }
+    }
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -1246,6 +1338,185 @@ int main() {
             kv.set_n_kv_pad(4096);
             GGML_ASSERT(kv.get_n_kv_rows(tu.ub) == 600);
             GGML_ASSERT(kv.get_n_kv(sinfo)      == 600);
+        }
+    }
+
+    // set_input_relative_pos() sparse path, dense path, SWA-filtered rows, and edge cases
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        {
+            const uint32_t kv_size = 300;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            // interleave seq 0 and seq 1 across cells 0..255 (n_valid = 128 per sequence)
+            for (llama_pos p = 0; p < 128; ++p) {
+                kv_add_range(kv, 0, p, 1);
+                kv_add_range(kv, 1, p, 1);
+            }
+
+            // sparse path: extent = 8 < n_valid/8 (= 16), single-seq slice and 2-slice interleaved
+            {
+                test_ubatch tu1({ { 0, 127 }, { 0, 64 }, { 0, 3 }, { 0, 0 } });
+                verify_relative_pos(kv, tu1.ub, 160, 1, true, 8);
+
+                test_ubatch tu2({ { 0, 127 }, { 0, 3 }, { 1, 127 }, { 1, 0 } });
+                verify_relative_pos(kv, tu2.ub, 160, 2, true, 8);
+
+                // threshold boundary: 15 hits sparse, 16 hits dense
+                test_ubatch tu3({ { 0, 100 } });
+                verify_relative_pos(kv, tu3.ub, 160, 1, true, 15);
+                verify_relative_pos(kv, tu3.ub, 160, 1, true, 16);
+            }
+
+            // dense path: extent = 32 with n_valid = 128
+            {
+                test_ubatch tu({ { 0, 127 }, { 0, 20 }, { 1, 127 }, { 1, 5 } });
+                verify_relative_pos(kv, tu.ub, 160, 2, true, 32);
+            }
+
+            // edge cases: extent = 0, extent = INT32_MAX, empty slice (n_valid = 0), multi-seq single slice, rows = nullptr
+            {
+                test_ubatch tu_zero({ { 0, 127 }, { 1, 50 } });
+                verify_relative_pos(kv, tu_zero.ub, 160, 2, true, 0);
+
+                test_ubatch tu_max({ { 0, 127 }, { 0, 50 } });
+                verify_relative_pos(kv, tu_max.ub, 160, 1, true, (uint32_t) INT32_MAX);
+
+                test_ubatch tu_empty({ { 2, 10 } });
+                verify_relative_pos(kv, tu_empty.ub, 160, 1, true, 8);
+                verify_relative_pos(kv, tu_empty.ub, 160, 1, true, 32);
+
+                test_ubatch tu_mixed({ { 0, 127 }, { 1, 64 }, { 0, 5 } });
+                GGML_ASSERT(llama_kv_cache::get_n_kv_slices(tu_mixed.ub) == 1);
+                verify_relative_pos(kv, tu_mixed.ub, 260, 1, true, 8);
+                verify_relative_pos(kv, tu_mixed.ub, 260, 1, true, 32);
+
+                test_ubatch tu_norows({ { 0, 127 }, { 1, 50 } });
+                verify_relative_pos(kv, tu_norows.ub, kv_size, 1, false, 8);
+                verify_relative_pos(kv, tu_norows.ub, kv_size, 1, false, 32);
+            }
+        }
+
+        // sparse path with SWA-filtered rows where some in-window seq_pos cells are absent from rows
+        {
+            const uint32_t n_swa = 128;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 300, 2, n_swa, LLAMA_SWA_TYPE_CHUNKED, nullptr, nullptr, nullptr, nullptr);
+
+            // place filtered positions both before and after the kept cell range in the cell array
+            kv_add_range(kv, 0, 0, 125);   // cells 0..124
+            kv_add_range(kv, 0, 128, 132); // cells 125..256 (kept for p1 = 130 -> n_valid = 132)
+            kv_add_range(kv, 0, 125, 3);   // cells 257..259
+
+            // p1 = 130, p_min = 128, extent = 8 -> window [123, 130] contains cells absent from rows on both sides
+            test_ubatch tu({ { 0, 130 } });
+            verify_relative_pos(kv, tu.ub, 160, 1, true, 8);
+            verify_relative_pos(kv, tu.ub, 160, 1, true, 32);
+            verify_pos_k(kv, tu.ub, 160, 1, true);
+            verify_pos_k(kv, tu.ub, 300, 1, false);
+        }
+
+        // sparse path with non-monotonic cell indices relative to position (dense range, gap, and SWA filter)
+        {
+            const uint32_t kv_size = 200;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            kv_add_range(kv, 1, 0, 32);  // cells 0..31
+            kv_add_range(kv, 0, 0, 96);  // cells 32..127 (pos 0..95)
+            kv_add_range(kv, 1, 32, 32); // cells 128..159
+            GGML_ASSERT(kv.seq_rm(1, 0, 32)); // frees cells 0..31
+
+            // higher positions wrap into freed low cell indices (cells 0..31 hold pos 96..127)
+            const auto sinfo_hi = kv_add_range(kv, 0, 96, 32);
+            GGML_ASSERT(sinfo_hi.head() == 0);
+
+            // dense position range (n_valid = 128, n_valid/8 = 16)
+            {
+                test_ubatch tu({ { 0, 127 }, { 0, 98 }, { 0, 95 }, { 0, 3 } });
+                verify_relative_pos(kv, tu.ub, 160, 1, true, 8);
+                verify_relative_pos(kv, tu.ub, 160, 1, true, 32);
+                verify_pos_k(kv, tu.ub, 160, 1, true);
+            }
+
+            // punch a gap across the wrap boundary (n_valid = 124, n_valid/8 = 15)
+            GGML_ASSERT(kv.seq_rm(0, 94, 98));
+            {
+                test_ubatch tu({ { 0, 127 }, { 0, 100 }, { 0, 96 }, { 0, 50 } });
+                verify_relative_pos(kv, tu.ub, 160, 1, true, 8);
+                verify_relative_pos(kv, tu.ub, 160, 1, true, 32);
+                verify_pos_k(kv, tu.ub, 160, 1, true);
+            }
+        }
+
+        {
+            const uint32_t n_swa = 128;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 300, 2, n_swa, LLAMA_SWA_TYPE_CHUNKED, nullptr, nullptr, nullptr, nullptr);
+
+            kv_add_range(kv, 1, 0, 40);    // cells 0..39
+            kv_add_range(kv, 0, 0, 128);   // cells 40..167 (filtered out when p_min = 128)
+            kv_add_range(kv, 0, 128, 100); // cells 168..267 (pos 128..227)
+            GGML_ASSERT(kv.seq_rm(1, 0, 40));
+
+            // pos 228..267 land in cells 0..39 while pos 128..227 stay in cells 168..267 (n_valid = 140)
+            const auto sinfo_hi = kv_add_range(kv, 0, 228, 40);
+            GGML_ASSERT(sinfo_hi.head() == 0);
+
+            test_ubatch tu({ { 0, 130 }, { 0, 230 }, { 0, 255 } });
+            verify_relative_pos(kv, tu.ub, 160, 1, true, 8);
+            verify_relative_pos(kv, tu.ub, 160, 1, true, 32);
+            verify_pos_k(kv, tu.ub, 160, 1, true);
+        }
+
+        // set_input_pos_k() dense cache, compacted kv_rows, multi-slice kv_rows, empty cells, -1 padding, and non-unified streams
+        {
+            const uint32_t kv_size = 300;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            for (llama_pos p = 0; p < 64; ++p) {
+                kv_add_range(kv, 0, p * 2, 1);
+                kv_add_range(kv, 1, p * 3 + 1, 1);
+            }
+            // leave empty holes inside the cache
+            kv.seq_rm(0, 10, 30);
+
+            // single-slice compacted kv_rows with trailing -1 padding
+            test_ubatch tu1({ { 0, 126 }, { 0, 64 } });
+            verify_pos_k(kv, tu1.ub, 96, 1, true);
+            verify_pos_k(kv, tu1.ub, kv_size, 1, false);
+
+            // multi-slice kv_rows (2 slices: seq 0 and seq 1)
+            test_ubatch tu2({ { 0, 126 }, { 0, 4 }, { 1, 190 }, { 1, 1 } });
+            verify_pos_k(kv, tu2.ub, 96, 2, true);
+
+            // empty slice (n_valid = 0 -> all -1)
+            test_ubatch tu_empty({ { 2, 10 } });
+            verify_pos_k(kv, tu_empty.ub, 96, 1, true);
+
+            // multi-seq single slice
+            test_ubatch tu_mixed({ { 0, 126 }, { 1, 100 }, { 0, 2 } });
+            GGML_ASSERT(llama_kv_cache::get_n_kv_slices(tu_mixed.ub) == 1);
+            verify_pos_k(kv, tu_mixed.ub, 160, 1, true);
+        }
+
+        // non-unified multi-stream KV cache (n_stream > 1, dense rows = nullptr)
+        {
+            const uint32_t kv_size = 64;
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            kv_add_range(kv, 0, 10, 12);
+            kv_add_range(kv, 2, 100, 8);
+            kv.seq_rm(0, 14, 18);
+
+            // slices map to streams via seq_to_stream (seq 2 in slice 0, seq 0 in slice 1)
+            test_ubatch tu_streams({ { 2, 108 }, { 0, 22 } });
+            verify_pos_k(kv, tu_streams.ub, kv_size, 2, false);
         }
     }
 

@@ -2348,6 +2348,14 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Add 1D relative-position bias using pos_k [n_kv, n_stream] and pos_q [n_batch * n_stream].
+    // Uses bin = pos_q - pos_k when pos_k >= 0 and 0 <= pos_q - pos_k < n_bins - 1, else n_bins - 1.
+    GGML_API void ggml_flash_attn_ext_set_rel_pos_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * pos_k,
+            struct ggml_tensor * pos_q);
+
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 

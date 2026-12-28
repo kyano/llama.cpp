@@ -2,17 +2,21 @@
 
 #include "common-context.cuh"
 
+struct ggml_backend_graph_optimize_params;
+
 // fused op chains of the Inkling 2 graph
-int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, ggml_backend_graph_optimize_params * params = nullptr);
 
 struct ggml_cuda_depth_mix_match {
-    const ggml_tensor * stack    = nullptr;
-    const ggml_tensor * cur      = nullptr;
-    const ggml_tensor * query    = nullptr;
-    ggml_tensor *       dst      = nullptr;
-    bool                norm_cur = false;
-    float               eps      = 0.0f;
-    float               scale    = 0.0f;
+    const ggml_tensor * stack        = nullptr;
+    const ggml_tensor * cur          = nullptr;
+    const ggml_tensor * query        = nullptr;
+    const ggml_tensor * out_norm_w   = nullptr;
+    ggml_tensor *       dst          = nullptr;
+    bool                norm_cur     = false;
+    float               eps          = 0.0f;
+    float               scale        = 0.0f;
+    float               out_norm_eps = 0.0f;
 };
 
 // node count of the depth mix at node i that the fused kernel can run, or 0; the caller does the memory range check
@@ -34,7 +38,7 @@ void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate
 
 // causal short conv: x = [past; cur^T], y = conv(x, w) (+ input-dependent taps per head), dst = s*(cur + y) + b (+ res)
 // the K - 1 columns of x that end at token Ts - 1 - slot are the conv state of slot, for the last kw slots (kw = 1 without rollback)
-// each thread does `run` tokens of a sequence in order, run == Ts lets dst be cur
+// each thread does `run` tokens of a sequence in order (run == 0 picks a run length automatically); run == Ts lets dst be cur
 struct ggml_cuda_short_conv_args {
     const float * past;    // [K - 1, C, S], strides in elements
     int64_t       past_s1;
@@ -58,18 +62,26 @@ struct ggml_cuda_short_conv_args {
     int           S;
     float         scale;
     float         bias;
+    bool          defer_state_store; // write state in a second kernel after conv finishes (when past aliases state with run < Ts)
 };
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
 // depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [n, Q, T]
-// norm_cur false: cur is already normalized
+// norm_cur false: cur is already normalized; out_norm_w non-null (Q == 1): applies rms_norm(dst, out_norm_eps) * out_norm_w
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
-        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst,
+        const ggml_tensor * out_norm_w = nullptr, float out_norm_eps = 0.0f);
 
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
+
+// large-batch loop controller: prep writes [rms_norm(cur); rms_norm(msg)] for MUL_MAT, combine applies the tanh gates
+void ggml_cuda_op_loop_ctrl_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg,
+        float eps, ggml_tensor * dst_rms);
+void ggml_cuda_op_loop_ctrl_combine(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg,
+        const ggml_tensor * forget, const ggml_tensor * gain, ggml_tensor * dst);
 
 // relative-position bias: dst[j, c] = w[:, j] . r[:, c] - s[c] for the rows j of w, -s[c] for the zero rows padded after them
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
