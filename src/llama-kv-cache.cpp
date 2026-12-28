@@ -656,15 +656,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
-
-            if (cells.seq_has(i, seq_id_src)) {
+        cells.for_each_seq_cell(seq_id_src, [&](uint32_t i) {
+            if (cells.pos_in(i, p0, p1)) {
                 cells.seq_add(i, seq_id_dst);
             }
-        }
+        });
 
         return;
     }
@@ -688,28 +684,26 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     sc_info.sdst.push_back(s1);
 
     v_cells[s1].reset();
-    for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
-        if (v_cells[s0].seq_has(i, seq_id_src)) {
-            llama_pos pos   = v_cells[s0].pos_get(i);
-            llama_pos shift = v_cells[s0].get_shift(i);
+    v_cells[s0].for_each_seq_cell(seq_id_src, [&](uint32_t i) {
+        llama_pos pos   = v_cells[s0].pos_get(i);
+        llama_pos shift = v_cells[s0].get_shift(i);
 
-            llama_kv_cell_ext ext = v_cells[s0].ext_get(i);
+        llama_kv_cell_ext ext = v_cells[s0].ext_get(i);
 
-            if (shift != 0) {
-                pos -= shift;
-                assert(pos >= 0);
-            }
-
-            v_cells[s1].pos_set(i, pos);
-            v_cells[s1].seq_add(i, seq_id_dst);
-
-            if (shift != 0) {
-                v_cells[s1].pos_add(i, shift);
-            }
-
-            v_cells[s1].ext_set(i, ext);
+        if (shift != 0) {
+            pos -= shift;
+            assert(pos >= 0);
         }
-    }
+
+        v_cells[s1].pos_set(i, pos);
+        v_cells[s1].seq_add(i, seq_id_dst);
+
+        if (shift != 0) {
+            v_cells[s1].pos_add(i, shift);
+        }
+
+        v_cells[s1].ext_set(i, ext);
+    });
 
     v_heads[s1] = v_heads[s0];
 
@@ -1154,6 +1148,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
     res.resize(n_seqs);
 
+    const bool can_recycle_swa = !swa_keep_all && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE;
+
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const auto seq_id = ubatch.seq_id_unq[s];
 
@@ -1181,6 +1177,84 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
+        }
+
+        if (!can_recycle_swa) {
+            if (cells.size() - cells.get_used() < n_tokens) {
+                return { };
+            }
+
+            if (head_cur >= cells.size()) {
+                head_cur = 0;
+            }
+
+            if (!cont) {
+                const uint32_t head_start = head_cur;
+
+                for (uint32_t idx = head_cur; res.idxs[s].size() < n_tokens; ++idx) {
+                    idx = cells.find_empty(idx);
+                    if (idx >= cells.size()) {
+                        break;
+                    }
+                    res.idxs[s].push_back(idx);
+                }
+
+                // wrap once to 0, bounded by head_start so no cell is visited twice
+                for (uint32_t idx = 0; res.idxs[s].size() < n_tokens; ++idx) {
+                    idx = cells.find_empty(idx);
+                    if (idx >= head_start) {
+                        break;
+                    }
+                    res.idxs[s].push_back(idx);
+                }
+
+                if (res.idxs[s].size() < n_tokens) {
+                    return { };
+                }
+
+                continue;
+            }
+
+            uint32_t n_tested = 0;
+
+            while (n_tested < cells.size()) {
+                const uint32_t next = cells.find_empty(head_cur);
+                n_tested += next - head_cur;
+                head_cur = next;
+
+                if (n_tested >= cells.size()) {
+                    return { };
+                }
+
+                if (head_cur > cells.size() - n_tokens) {
+                    n_tested += cells.size() - head_cur;
+                    head_cur = 0;
+                    continue;
+                }
+
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const uint32_t idx = head_cur++;
+                    n_tested++;
+
+                    if (cells.is_empty(idx)) {
+                        res.idxs[s].push_back(idx);
+                    } else {
+                        break;
+                    }
+                }
+
+                if (res.idxs[s].size() == n_tokens) {
+                    break;
+                }
+
+                res.idxs[s].clear();
+            }
+
+            if (res.idxs[s].size() < n_tokens) {
+                return { };
+            }
+
+            continue;
         }
 
         uint32_t n_tested = 0;
@@ -1215,7 +1289,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - mask SWA, the cell must be masked for all of its sequences
                 bool can_use = cells.is_empty(idx);
 
-                if (!can_use && cells.seq_count(idx) == 1) {
+                if (!can_use && can_recycle_swa && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
 
                     // (disabled) causal mask
@@ -1228,11 +1302,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask (never recycle masked cells in a full-size SWA cache)
-                        if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
-                } else if (!can_use && !swa_keep_all && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && can_recycle_swa) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -1448,12 +1522,21 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+void llama_kv_cache::set_n_kv_pad(uint32_t n_pad) {
+    uint32_t pad = 256;
+    const uint32_t target = std::min<uint32_t>(16384u, std::max<uint32_t>(256u, n_pad));
+    while (pad < target) {
+        pad <<= 1;
+    }
+    n_kv_pad = pad;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = n_stream == 1 ? n_kv_pad : 256;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1536,7 +1619,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const bool has_swa = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE;
+    const uint32_t n_pad_cur = has_swa ? 256u : std::min<uint32_t>(n_kv_pad, 1024u);
 
     uint32_t n_max = 0;
 
@@ -1827,6 +1911,11 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     }
 }
 
+// count leading non-negative cell indices in a kv_rows slice padded with -1
+static int64_t kv_rows_count(const int32_t * rows, int64_t n_kv) {
+    return std::partition_point(rows, rows + n_kv, [](int32_t c) { return c >= 0; }) - rows;
+}
+
 struct args_set_input_attn_mask {
     const llama_hparams & hparams;
     const llama_ubatch  * ubatch;
@@ -1868,6 +1957,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
+    const bool single_seq_slice = rows_all != nullptr && (n_stream > 1 || ubatch->n_seqs_unq == 1);
+
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
@@ -1884,11 +1975,30 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
+        const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
+
+        // single token per slice: when all valid rows are visible, fill mask directly without per-cell checks
+        if (single_seq_slice && n_tps == 1 && !is_2d && !alibi && !args.block_uniform) {
+            const llama_seq_id seq_id = ubatch->seq_id[s][0];
+            const auto &       cells  = v_cells.at(seq_to_stream[seq_id]);
+            const llama_pos    p1     = ubatch->pos[s];
+
+            const bool swa_prefiltered = !swa || (n_swa > 0 && (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED));
+            const bool causal_all_vis  = !causal || p1 >= cells.seq_pos_max(seq_id);
+
+            if (swa_prefiltered && causal_all_vis) {
+                const int64_t n_valid = kv_rows_count(rows, n_kv);
+                T * row_dst = data + n_kv*s;
+
+                std::fill_n(row_dst,           n_valid,        mask_keep);
+                std::fill_n(row_dst + n_valid, n_kv - n_valid, mask_drop);
+                continue;
+            }
+        }
+
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
-
-        const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
@@ -1954,13 +2064,25 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 // cell of the column, negative for padding
                 const int32_t j = rows ? rows[c] : (int32_t) c;
 
-                if (j < 0 || cells.is_empty(j)) {
+                if (j < 0) {
+                    if (alibi || !prev) {
+                        std::fill_n(data + idst + jj, n_kv - (int64_t) jj, mask_drop);
+                        break;
+                    }
                     goto skip;
                 }
 
-                // mask the token if not the same sequence
-                if (!cells.seq_has(j, seq_id)) {
-                    goto skip;
+                if (single_seq_slice) {
+                    assert(!cells.is_empty(j) && cells.seq_has(j, seq_id));
+                } else {
+                    if (cells.is_empty(j)) {
+                        goto skip;
+                    }
+
+                    // mask the token if not the same sequence
+                    if (!cells.seq_has(j, seq_id)) {
+                        goto skip;
+                    }
                 }
 
                 p0 = cells.pos_get(j);
@@ -2552,36 +2674,42 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
-        uint32_t cell_range_begin = cells.size();
+        if (seq_id >= 0) {
+            const llama_pos pos_max = cells.seq_pos_max(seq_id);
+            if (pos_max >= 0) {
+                cells.for_each_seq_cell(seq_id, [&](uint32_t i) {
+                    // check the cell is not SWA-masked (a full-size SWA cache writes every cell)
+                    if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), pos_max)) {
+                        return;
+                    }
+                    ++cell_count;
+                    if (!cr.data.empty() && cr.data.back().second == i) {
+                        cr.data.back().second = i + 1;
+                    } else {
+                        cr.data.emplace_back(i, i + 1);
+                    }
+                });
+            }
+        } else {
+            uint32_t cell_range_begin = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            bool add_cell = true;
-
-            add_cell = add_cell && !cells.is_empty(i);
-            add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
-
-            // check the cell is not SWA-masked (a full-size SWA cache writes every cell)
-            if (add_cell && seq_id != -1 && !swa_keep_all) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
-
-                add_cell = !is_masked;
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i)) {
+                    ++cell_count;
+                    if (cell_range_begin == cells.size()) {
+                        cell_range_begin = i;
+                    }
+                } else {
+                    if (cell_range_begin != cells.size()) {
+                        cr.data.emplace_back(cell_range_begin, i);
+                        cell_range_begin = cells.size();
+                    }
+                }
             }
 
-            if (add_cell) {
-                ++cell_count;
-                if (cell_range_begin == cells.size()) {
-                    cell_range_begin = i;
-                }
-            } else {
-                if (cell_range_begin != cells.size()) {
-                    cr.data.emplace_back(cell_range_begin, i);
-                    cell_range_begin = cells.size();
-                }
+            if (cell_range_begin != cells.size()) {
+                cr.data.emplace_back(cell_range_begin, cells.size());
             }
-        }
-
-        if (cell_range_begin != cells.size()) {
-            cr.data.emplace_back(cell_range_begin, cells.size());
         }
 
         // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count

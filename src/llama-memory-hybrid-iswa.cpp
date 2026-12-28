@@ -142,6 +142,10 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
     return mem_attn->get_can_shift();
 }
 
+void llama_memory_hybrid_iswa::set_n_kv_pad(uint32_t n_pad) {
+    mem_attn->set_n_kv_pad(n_pad);
+}
+
 void llama_memory_hybrid_iswa::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);

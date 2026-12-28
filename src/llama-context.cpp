@@ -856,6 +856,9 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             }
         }
         cparams.auto_fkvr = false;
+        if (kv_rows_active && cparams.n_seq_max > 1 && memory) {
+            memory->set_n_kv_pad(256u * std::min<uint32_t>(64u, cparams.n_seq_max));
+        }
     }
 
     if (cparams.auto_fhc) {

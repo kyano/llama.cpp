@@ -132,6 +132,8 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    virtual void set_n_kv_pad(uint32_t n_pad) { GGML_UNUSED(n_pad); }
+
     //
     // ops
     //

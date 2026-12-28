@@ -151,6 +151,13 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
 }
 
+void llama_memory_hybrid_idx::set_n_kv_pad(uint32_t n_pad) {
+    llama_memory_hybrid::set_n_kv_pad(n_pad);
+    if (mem_idx) {
+        mem_idx->set_n_kv_pad(n_pad);
+    }
+}
+
 void llama_memory_hybrid_idx::clear(bool data) {
     llama_memory_hybrid::clear(data);
 

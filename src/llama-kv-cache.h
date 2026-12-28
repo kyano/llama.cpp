@@ -146,6 +146,8 @@ public:
 
     bool get_can_shift() const override;
 
+    void set_n_kv_pad(uint32_t n_pad) override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -316,6 +318,7 @@ private:
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
+    uint32_t n_kv_pad        = 256;
 
     // full-size SWA cache (--swa-full): do not recycle or skip cells outside the window, the attention mask still uses n_swa
     bool swa_keep_all = false;
